@@ -22,6 +22,7 @@ from app.config import settings
 from app.document_service import extract_pdf_pages
 from app.models import Document, DocumentSemanticIndex
 from app.ollama_service import OLLAMA_URL, embedding_model_digest
+from app.online_ai_service import online_completion
 
 
 INDEX_VERSION = 3
@@ -317,6 +318,8 @@ def cited_passages(answer: str, passages: list[Passage]) -> tuple[list[Passage],
 def chat_completion(
     system_prompt: str, content: str, model: str | None, max_tokens: int, response_format: dict | None = None
 ) -> str:
+    if model and model.startswith("online/"):
+        return online_completion(system_prompt, content, model, max_tokens, response_format)
     payload = {
         "model": model or settings.ollama_model,
         "stream": False,

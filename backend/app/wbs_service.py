@@ -6,22 +6,27 @@
 # @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
 # @license   GPL3
 
+import contextvars
 import hashlib
 import json
 import logging
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
-from app.ai_operations import check_cancelled
+from app.ai_operations import abort_parallel, check_cancelled, parallel_abort, parallel_operation
 from app.knowledge_service import EMBED_BATCH_SIZE, Passage, chat_completion, document_chunks, find_passages, find_passages_many
 from app.models import Document
 
 
 BATCH_CHARACTERS = 4500
 ITEMS_PER_BATCH = 10
-logger = logging.getLogger(__name__)
+ONLINE_BATCH_WORKERS = 3
+logger = logging.getLogger("uvicorn.error")
 
 
 class SuggestedItem(BaseModel):
@@ -56,6 +61,7 @@ def source_documents(documents: list[Document]) -> tuple[list[dict], list[list[d
 
 
 def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Session) -> tuple[list[dict], list[dict], list[dict]]:
+    started = time.monotonic()
     documents = [scope, *supporting]
     snapshots, document_parts = source_documents(documents)
     sources = {}
@@ -88,6 +94,7 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
         length += len(part["text"])
     if current:
         batches.append(current)
+    logger.info("WBS prepared %d scope batches in %.2fs", len(batches), time.monotonic() - started)
 
     groups = {}
     work = {}
@@ -96,7 +103,7 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
     def support_query(parts: list[dict]) -> str:
         return " ".join(part["text"][:160] for part in parts)[:1200]
 
-    def process(parts: list[dict], prefetched: list[Passage] | None = None):
+    def prepare(parts: list[dict], prefetched: list[Passage] | None):
         check_cancelled()
         supporting_parts = []
         if supporting:
@@ -139,6 +146,10 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
             "Suggest effort in person-days as an unverified estimate, or null if not reasonably estimable. "
             f"Return at most {ITEMS_PER_BATCH} items."
         )
+        return system_prompt, prompt, response_format, primary, allowed
+
+    def suggest(prepared):
+        system_prompt, prompt, response_format, primary, allowed = prepared
         for attempt in range(2):
             response = chat_completion(
                 system_prompt + (" The previous response was invalid. Use only the supplied IDs and nonblank names."
@@ -161,6 +172,12 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
                 break
             if attempt:
                 raise ValueError("The model returned invalid WBS evidence or work package details")
+        return result
+
+    def process(parts: list[dict], prefetched: list[Passage] | None = None, result: SuggestedBatch | None = None):
+        check_cancelled()
+        if result is None:
+            result = suggest(prepare(parts, prefetched))
         if len(result.items) == ITEMS_PER_BATCH:
             if len(parts) > 1:
                 midpoint = len(parts) // 2
@@ -211,10 +228,40 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
         )
         if supporting:
             db.commit()
-        for offset, (batch, passages) in enumerate(zip(group, matches, strict=True), start=1):
-            check_cancelled()
-            process(batch, passages)
-            logger.info("WBS scope batches completed: %d/%d; work packages: %d", start + offset, len(batches), len(work))
+        operation = parallel_operation() if model.startswith("online/") else None
+        width = ONLINE_BATCH_WORKERS if operation is not None else 1
+        for wave_start in range(0, len(group), width):
+            wave = list(zip(group[wave_start:wave_start + width], matches[wave_start:wave_start + width], strict=True))
+            if len(wave) == 1:
+                results = [None]
+            else:
+                prepared = [prepare(batch, passages) for batch, passages in wave]
+                event = threading.Event()
+                results = [None] * len(wave)
+
+                def run_request(context, request):
+                    def run():
+                        with parallel_abort(event):
+                            return suggest(request)
+                    return context.run(run)
+
+                with ThreadPoolExecutor(max_workers=width) as executor:
+                    futures = {
+                        executor.submit(run_request, contextvars.copy_context(), request): index
+                        for index, request in enumerate(prepared)
+                    }
+                    try:
+                        for future in as_completed(futures):
+                            results[futures[future]] = future.result()
+                    except Exception:
+                        abort_parallel(operation, event)
+                        for future in futures:
+                            future.cancel()
+                        raise
+            for offset, ((batch, passages), result) in enumerate(zip(wave, results, strict=True), start=1):
+                process(batch, passages, result)
+                logger.info("WBS scope batches completed: %d/%d; work packages: %d",
+                            start + wave_start + offset, len(batches), len(work))
     if not work:
         raise ValueError("No work packages were found in the selected scope document")
     items = []
@@ -223,6 +270,7 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
         items.extend(item for item in work.values() if item["parent_id"] == group["id"])
     packages = [item for item in items if item["parent_id"] is not None]
     group_names = {group["id"]: group["title"] for group in groups.values()}
+    logger.info("WBS scope processing finished in %.2fs; work packages: %d", time.monotonic() - started, len(packages))
     for start in range(0, len(packages), 20):
         check_cancelled()
         batch = packages[start:start + 20]
@@ -283,4 +331,5 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
                 for number in result[f"item_{index}"]
             ]
     used = {source_id for item in items for source_id in item["source_ids"]}
+    logger.info("WBS generation finished in %.2fs", time.monotonic() - started)
     return snapshots, [source for source_id, source in sources.items() if source_id in used], items

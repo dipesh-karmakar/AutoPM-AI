@@ -187,12 +187,14 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
   async function generate(event) {
     event.preventDefault();
     if (!discardChanges()) return;
+    const online = model.startsWith("online/");
+    if (online && !window.confirm("Send the selected scope and relevant supporting document content to the selected online provider? Provider charges and data policies apply.")) return;
     setError("");
     setNotice("");
     setGenerating(true);
     try {
       const result = await aiOperation.run(base, {
-        scope_document_id: scopeId, supporting_document_ids: supportIds, model,
+        scope_document_id: scopeId, supporting_document_ids: supportIds, model, allow_external: online,
       });
       setDraft(editableDraft(result));
       setDrafts((current) => [result, ...current]);
@@ -389,7 +391,7 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
           </div>
         </form>
         {generating && <p className="hint" role="status">{aiOperation.stopping
-          ? "Stopping the request and checking whether the model can be unloaded..."
+          ? "Stopping the request..."
           : "Processing the scope in batches. This can take several minutes; you can switch project tabs while it runs."}</p>}
         <p className="hint">Each generation creates a separate version. Larger documents take longer to process.</p>
       </section>
@@ -409,7 +411,7 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
               <label>Draft version
                 <select value={draft.id} disabled={busy} onChange={(event) => selectVersion(event.target.value)}>
                   {drafts.map((version, index) => (
-                    <option key={version.id} value={version.id}>Draft {drafts.length - index} · {new Date(version.created_at).toLocaleString()} · {version.scope_name}</option>
+                    <option key={version.id} value={version.id}>Draft {drafts.length - index} · {new Date(version.created_at).toLocaleString()} · {version.model || "Imported"} · {version.scope_name}</option>
                   ))}
                 </select>
               </label>

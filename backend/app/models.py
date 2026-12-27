@@ -105,6 +105,17 @@ class DocumentSemanticIndex(Base):
     chunks: Mapped[list[dict]] = mapped_column(JSON)
 
 
+class ProjectAIProvider(Base):
+    __tablename__ = "project_ai_providers"
+
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    model: Mapped[str] = mapped_column(String(180))
+    api_key: Mapped[str] = mapped_column(Text)
+
+
 class WBSDraft(Base):
     __tablename__ = "wbs_drafts"
 

@@ -28,8 +28,9 @@ from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
 from app.knowledge_service import answer_sources, document_chunks, find_passages, generate_answer, standalone_question
-from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, User, WBSDraft
+from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, User, WBSDraft
 from app.ollama_service import import_model, list_models
+from app.online_ai_service import PROVIDERS, OnlineAIError, online_models, provider_configs, provider_status, use_provider_configs
 from app.wbs_import_service import import_wbs
 from app.wbs_service import generate_wbs
 from app.schemas import (
@@ -43,6 +44,7 @@ from app.schemas import (
     KnowledgeAnswer,
     KnowledgeQuestion,
     ProjectCreate,
+    ProjectAIProviderUpdate,
     ProjectOut,
     ProjectUpdate,
     WBSDraftOut,
@@ -117,6 +119,16 @@ def start_ai_operation(operation_id, project_id, identity, model):
         return begin(operation_id, project_id, identity.subject, model)
     except OperationError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def validate_ai_model(model, allow_external):
+    if model.startswith("online/"):
+        if not allow_external:
+            raise HTTPException(status_code=403, detail="Confirm sending project content to the online provider.")
+        if model not in [item["name"] for item in online_models()]:
+            raise HTTPException(status_code=400, detail="The selected online model is not configured.")
+    elif model not in [item["name"] for item in list_models()]:
+        raise HTTPException(status_code=400, detail="Choose a locally installed model")
 
 
 @app.post("/api/v1/projects/{project_id}/ai/operations", status_code=201)
@@ -493,7 +505,7 @@ def answer_project_question(
         payload.operation_id, project_id, identity, payload.model or settings.ollama_model
     )
     try:
-        with activate(operation) if payload.operation_id else nullcontext():
+        with use_provider_configs(provider_configs(db, project_id)), activate(operation) if payload.operation_id else nullcontext():
             return answer_project_question_with_operation(project_id, payload, request, db, identity, user, operation)
     except OperationCancelled as error:
         db.rollback()
@@ -511,8 +523,8 @@ def answer_project_question_with_operation(project_id, payload, request, db, ide
         .all()
     )
     try:
-        if payload.model and payload.model not in [item["name"] for item in list_models()]:
-            raise HTTPException(status_code=400, detail="Choose a locally installed model")
+        if payload.model:
+            validate_ai_model(payload.model, payload.allow_external)
         history = [turn.model_dump() for turn in payload.history]
         search_question = standalone_question(payload.question, history, payload.model)
         passages = find_passages(search_question, documents, db)
@@ -535,6 +547,10 @@ def answer_project_question_with_operation(project_id, payload, request, db, ide
             status_code=503,
             detail="Local AI timed out. Large models or first-time indexing can take longer; try a smaller model.",
         ) from error
+    except OnlineAIError as error:
+        operation.check()
+        audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except (httpx.HTTPError, ValueError) as error:
         operation.check()
         logger.warning("Local AI request failed: %s", error)
@@ -645,7 +661,7 @@ def create_wbs_draft(
     user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
     operation = start_ai_operation(payload.operation_id, project_id, identity, payload.model)
     try:
-        with activate(operation) if payload.operation_id else nullcontext():
+        with use_provider_configs(provider_configs(db, project_id)), activate(operation) if payload.operation_id else nullcontext():
             return create_wbs_draft_with_operation(project_id, payload, request, db, identity, user, operation)
     except OperationCancelled as error:
         db.rollback()
@@ -666,8 +682,7 @@ def create_wbs_draft_with_operation(project_id, payload, request, db, identity, 
     if len(selected) != len(document_ids):
         raise HTTPException(status_code=404, detail="A selected project document is unavailable")
     try:
-        if payload.model not in [item["name"] for item in list_models()]:
-            raise HTTPException(status_code=400, detail="Choose a locally installed model")
+        validate_ai_model(payload.model, payload.allow_external)
         snapshots, sources, items = generate_wbs(
             selected[payload.scope_document_id],
             [selected[doc_id] for doc_id in payload.supporting_document_ids],
@@ -794,11 +809,64 @@ def project_models(
     identity: Identity = Depends(get_identity),
 ):
     require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    configs = provider_configs(db, project_id)
+    online = online_models(configs)
     try:
-        return {"models": list_models(), "default": settings.ollama_model}
+        local = list_models()
+        local_error = None
     except (httpx.HTTPError, ValueError, TypeError) as error:
         logger.warning("Could not list local models: %s", type(error).__name__)
-        raise HTTPException(status_code=503, detail="Local AI is unavailable. Check the Ollama service.") from error
+        local = []
+        local_error = "Local AI is unavailable. Document search requires Ollama."
+    return {"models": local + online, "default": settings.ollama_model, "providers": provider_status(configs),
+            "local_error": local_error}
+
+
+@app.put("/api/v1/projects/{project_id}/models/providers/{provider}")
+def update_project_ai_provider(
+    project_id: str,
+    provider: str,
+    payload: ProjectAIProviderUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"admin"}, db, identity)
+    if not settings.dev_auth:
+        raise HTTPException(status_code=403, detail="In-app key storage is available only in development mode.")
+    if provider not in PROVIDERS:
+        raise HTTPException(status_code=404, detail="Unknown AI provider")
+    entry = db.get(ProjectAIProvider, (project_id, provider))
+    key = payload.api_key.get_secret_value().strip() if payload.api_key else ""
+    if len(key) > 4096:
+        raise HTTPException(status_code=422, detail="API key is too long.")
+    if not key and entry is None:
+        raise HTTPException(status_code=422, detail="Enter an API key for this project.")
+    if entry is None:
+        entry = ProjectAIProvider(project_id=project_id, provider=provider, model=payload.model, api_key=key)
+        db.add(entry)
+    else:
+        entry.model = payload.model
+        if key:
+            entry.api_key = key
+    audit(db, identity, request, "model.provider.update", provider, "success", user.organization_id, project_id)
+    return {"status": "configured"}
+
+
+@app.delete("/api/v1/projects/{project_id}/models/providers/{provider}", status_code=204)
+def delete_project_ai_provider(
+    project_id: str,
+    provider: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"admin"}, db, identity)
+    entry = db.get(ProjectAIProvider, (project_id, provider))
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Project provider configuration not found")
+    db.delete(entry)
+    audit(db, identity, request, "model.provider.delete", provider, "success", user.organization_id, project_id)
 
 
 @app.post("/api/v1/projects/{project_id}/models/import", status_code=201)

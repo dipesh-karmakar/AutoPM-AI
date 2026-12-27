@@ -27,6 +27,7 @@ os.environ["DOCUMENT_STORAGE"] = "./test_storage"
 from fastapi.testclient import TestClient
 from fastapi import UploadFile
 from openpyxl import Workbook
+from pydantic import SecretStr
 
 from app.config import settings
 from app import ai_operations
@@ -38,6 +39,7 @@ from app.knowledge_service import (
     generate_answer, split_long_section, standalone_question,
 )
 from app.ollama_service import embedding_model_digest, import_model, list_models, unload_model
+from app.online_ai_service import PROVIDERS, OnlineAIError, online_completion, provider_configs, use_provider_configs
 from app.schemas import WBSGenerate, WBSSave
 from app.wbs_service import generate_wbs
 
@@ -671,6 +673,268 @@ def test_model_selection_is_project_scoped_and_checked(tmp_path, monkeypatch):
                        json={"question": "eCall?", "model": "unknown"}).status_code == 400
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini", "xai"])
+def test_online_provider_request_and_response(provider, monkeypatch):
+    monkeypatch.setattr(settings, f"{provider}_api_key", SecretStr("test-key"))
+    monkeypatch.setattr(settings, f"{provider}_model", "test-model")
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        if provider == "anthropic":
+            body = {"stop_reason": "end_turn", "content": [{"type": "text", "text": '{"ok": true}'}]}
+        else:
+            body = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("app.online_ai_service.post", fake_post)
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+    assert online_completion("Follow instructions.", "Synthetic content", f"online/{provider}/test-model", 100, schema) == '{"ok": true}'
+    url, options = calls[0]
+    assert url.startswith("https://")
+    assert options["json"]["model"] == "test-model"
+    assert options["trust_env"] is False
+    assert "Synthetic content" in json.dumps(options["json"])
+    if provider == "anthropic":
+        assert options["headers"]["x-api-key"] == "test-key"
+        assert options["json"]["max_tokens"] == 100
+        assert "JSON object" in options["json"]["system"]
+    else:
+        assert options["headers"]["Authorization"] == "Bearer test-key"
+        assert options["json"]["response_format"] == {"type": "json_object"}
+        assert options["json"]["max_completion_tokens" if provider == "openai" else "max_tokens"] == 100
+
+
+def test_online_provider_failure_is_actionable_without_exposing_response(monkeypatch):
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("test-secret"))
+    monkeypatch.setattr(settings, "openai_model", "test-model")
+    monkeypatch.setattr("app.online_ai_service.post", lambda url, **kwargs: httpx.Response(
+        401, text="sensitive provider response", request=httpx.Request("POST", url)))
+    with pytest.raises(OnlineAIError) as error:
+        online_completion("system", "synthetic", "online/openai/test-model", 20, None)
+    assert "API key" in str(error.value)
+    assert "sensitive" not in str(error.value)
+    assert "test-secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("provider", "reason", "expected"),
+    [
+        ("gemini", "length", "output token limit"),
+        ("gemini", "content_filter", "blocked"),
+        ("anthropic", "max_tokens", "output token limit"),
+        ("gemini", "sensitive-provider-data", "did not complete"),
+    ],
+)
+def test_incomplete_provider_response_reports_safe_reason_and_timing(provider, reason, expected, monkeypatch, caplog):
+    monkeypatch.setattr(settings, f"{provider}_api_key", SecretStr("synthetic-secret"))
+    monkeypatch.setattr(settings, f"{provider}_model", "test-model")
+    response = (
+        {"stop_reason": reason, "content": [{"type": "text", "text": "sensitive response"}]}
+        if provider == "anthropic"
+        else {"choices": [{"finish_reason": reason, "message": {"content": "sensitive response"}}]}
+    )
+    monkeypatch.setattr("app.online_ai_service.post", lambda url, **kwargs: httpx.Response(
+        200, json=response, request=httpx.Request("POST", url)))
+    with caplog.at_level("INFO", logger="uvicorn.error"), pytest.raises(OnlineAIError) as error:
+        online_completion("system", "sensitive prompt", f"online/{provider}/test-model", 20, None)
+    assert expected in str(error.value)
+    assert "sensitive" not in str(error.value)
+    assert "request HTTP 200 after" in caplog.text
+    assert all(value not in caplog.text for value in ("synthetic-secret", "sensitive prompt", "sensitive response"))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('```json\n{"ok": true}\n```', '{"ok": true}'),
+        ("not JSON", None),
+        ("[]", None),
+    ],
+)
+def test_online_structured_response_handling(text, expected, monkeypatch):
+    monkeypatch.setattr(settings, "anthropic_api_key", SecretStr("test-key"))
+    monkeypatch.setattr(settings, "anthropic_model", "test-model")
+    monkeypatch.setattr("app.online_ai_service.post", lambda url, **kwargs: httpx.Response(
+        200, json={"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]},
+        request=httpx.Request("POST", url)))
+    args = ("system", "synthetic", "online/anthropic/test-model", 20, {"type": "object"})
+    if expected is None:
+        with pytest.raises(OnlineAIError, match="invalid"):
+            online_completion(*args)
+    else:
+        assert online_completion(*args) == expected
+
+
+def test_project_provider_configuration_is_isolated_and_used(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr(""))
+    monkeypatch.setattr("app.main.list_models", lambda: [])
+    owner = dev_headers("provider-owner")
+    viewer = dev_headers("provider-viewer")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Provider project"}).json()["id"]
+    other_id = client.post("/api/v1/projects", headers=owner, json={"name": "Other provider project"}).json()["id"]
+    viewer_id = client.get("/api/v1/me", headers=viewer).json()["user"]["id"]
+    client.post(f"/api/v1/projects/{project_id}/memberships", headers=owner,
+                json={"user_id": viewer_id, "role": "viewer"})
+    path = f"/api/v1/projects/{project_id}/models/providers/openai"
+    payload = {"model": "project-model", "api_key": "synthetic-project-secret"}
+    assert client.put(path, headers=viewer, json=payload).status_code == 403
+    response = client.put(path, headers=owner, json=payload)
+    assert response.status_code == 200 and "synthetic-project-secret" not in response.text
+    models = client.get(f"/api/v1/projects/{project_id}/models", headers=viewer)
+    assert "synthetic-project-secret" not in models.text
+    provider = next(p for p in models.json()["providers"] if p["id"] == "openai")
+    assert provider["configured"] and provider["source"] == "project" and provider["model"] == "project-model"
+    other_models = client.get(f"/api/v1/projects/{other_id}/models", headers=owner).json()
+    assert "online/openai/project-model" not in [item["name"] for item in other_models["models"]]
+    denied = client.post(f"/api/v1/projects/{other_id}/knowledge/answer", headers=owner, json={
+        "question": "What is the scope?", "model": "online/openai/project-model", "allow_external": True,
+    })
+    assert denied.status_code == 400
+
+    doc = client.post(f"/api/v1/projects/{project_id}/documents", headers=owner,
+                      files={"file": ("scope.txt", b"Build a feature.", "text/plain")}).json()
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(kwargs["headers"]["Authorization"])
+        body = json.loads(kwargs["json"]["messages"][1]["content"])
+        text = json.dumps({"items": [{
+            "group": "Delivery", "title": "Build feature", "description": "",
+            "effort_days": 1, "primary_source": body["scope_passages"][0]["id"], "additional_sources": [],
+        }]})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": text}}]},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("app.online_ai_service.post", fake_post)
+    draft = client.post(f"/api/v1/projects/{project_id}/wbs/drafts", headers=owner, json={
+        "scope_document_id": doc["id"], "model": "online/openai/project-model", "allow_external": True,
+    })
+    assert draft.status_code == 201, draft.text
+    assert calls == ["Bearer synthetic-project-secret"]
+
+    monkeypatch.setattr("app.main.find_passages", lambda question, documents, db: [
+        Passage(documents[0].id, "scope.txt", "1.0", "DRAFT", "Build a feature.", None, 1.0)])
+
+    def fake_chat_post(url, **kwargs):
+        calls.append(kwargs["headers"]["Authorization"])
+        text = json.dumps({"answerable": True, "answer": "Build a feature. [1]", "citations": [1]})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": text}}]},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("app.online_ai_service.post", fake_chat_post)
+    answer = client.post(f"/api/v1/projects/{project_id}/knowledge/answer", headers=viewer, json={
+        "question": "What is the scope?", "model": "online/openai/project-model", "allow_external": True,
+    })
+    assert answer.status_code == 200 and calls[-1] == "Bearer synthetic-project-secret"
+    assert client.put(path, headers=owner, json={"model": "renamed-model"}).status_code == 200
+    with SessionLocal() as db:
+        from app.models import ProjectAIProvider
+        entry = db.get(ProjectAIProvider, (project_id, "openai"))
+        assert entry.api_key == "synthetic-project-secret" and entry.model == "renamed-model"
+    assert client.delete(path, headers=viewer).status_code == 403
+    assert client.delete(path, headers=owner).status_code == 204
+    with SessionLocal() as db:
+        assert db.get(ProjectAIProvider, (project_id, "openai")) is None
+
+
+def test_project_provider_keys_disabled_outside_development(monkeypatch):
+    from app.auth import Identity, get_identity
+
+    owner = dev_headers("provider-mode-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Provider mode"}).json()["id"]
+    path = f"/api/v1/projects/{project_id}/models/providers/openai"
+    assert client.put(path, headers=owner, json={"model": "test", "api_key": "synthetic"}).status_code == 200
+    app.dependency_overrides[get_identity] = lambda: Identity("provider-mode-owner", "Test", None)
+    monkeypatch.setattr(settings, "dev_auth", False)
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr(""))
+    monkeypatch.setattr("app.main.list_models", lambda: [])
+    try:
+        assert client.put(path, headers=owner, json={"model": "test", "api_key": "replacement"}).status_code == 403
+        response = client.get(f"/api/v1/projects/{project_id}/models", headers=owner)
+        provider = next(p for p in response.json()["providers"] if p["id"] == "openai")
+        assert not provider["configured"] and not provider["editable"]
+        assert client.delete(path, headers=owner).status_code == 204
+    finally:
+        del app.dependency_overrides[get_identity]
+
+
+def test_provider_setup_available_when_local_ai_is_offline(monkeypatch):
+    def offline():
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr("app.main.list_models", offline)
+    owner = dev_headers("provider-offline-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Provider offline"}).json()["id"]
+    response = client.get(f"/api/v1/projects/{project_id}/models", headers=owner)
+    assert response.status_code == 200
+    assert response.json()["providers"]
+    assert "unavailable" in response.json()["local_error"]
+
+
+def test_online_wbs_requires_consent_and_creates_separate_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("test-key"))
+    monkeypatch.setattr(settings, "openai_model", "test-model")
+    owner = dev_headers("online-wbs-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Online WBS"}).json()["id"]
+    doc = client.post(
+        f"/api/v1/projects/{project_id}/documents", headers=owner,
+        files={"file": ("scope.txt", b"Build a feature.", "text/plain")},
+    ).json()
+    path = f"/api/v1/projects/{project_id}/wbs/drafts"
+    payload = {"scope_document_id": doc["id"], "supporting_document_ids": [], "model": "online/openai/test-model"}
+    calls = []
+
+    def fake_post(url, **kwargs):
+        body = json.loads(kwargs["json"]["messages"][1]["content"])
+        calls.append(kwargs["json"]["model"])
+        content = json.dumps({"items": [{
+            "group": "Delivery", "title": "Build feature", "description": "",
+            "effort_days": 1, "primary_source": body["scope_passages"][0]["id"], "additional_sources": [],
+        }]})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("app.online_ai_service.post", fake_post)
+    monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one", "size": 1}])
+    model_list = client.get(f"/api/v1/projects/{project_id}/models", headers=owner)
+    assert model_list.status_code == 200
+    assert "online/openai/test-model" in [item["name"] for item in model_list.json()["models"]]
+    assert "test-key" not in model_list.text
+    assert client.post(path, headers=owner, json=payload).status_code == 403
+    assert calls == []
+    created = client.post(path, headers=owner, json={**payload, "allow_external": True})
+    assert created.status_code == 201, created.text
+    assert created.json()["model"] == "online/openai/test-model"
+    assert len(client.get(path, headers=owner).json()) == 1
+    assert calls == ["test-model"]
+
+
+def test_online_chat_requires_consent_and_stopping_does_not_unload_local_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("test-key"))
+    monkeypatch.setattr(settings, "openai_model", "test-model")
+    owner = dev_headers("online-chat-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Online chat"}).json()["id"]
+    client.post(f"/api/v1/projects/{project_id}/documents", headers=owner,
+                files={"file": ("scope.txt", b"Build a feature.", "text/plain")})
+    monkeypatch.setattr("app.main.find_passages", lambda question, documents, db: [
+        Passage(documents[0].id, "scope.txt", "1.0", "DRAFT", "Build a feature.", None, 1.0)])
+    monkeypatch.setattr("app.main.generate_answer",
+                        lambda question, passages, model: GeneratedAnswer("Build a feature. [1]", True, [1]))
+    path = f"/api/v1/projects/{project_id}/knowledge/answer"
+    payload = {"question": "What is the scope?", "model": "online/openai/test-model"}
+    assert client.post(path, headers=owner, json=payload).status_code == 403
+    assert client.post(path, headers=owner, json={**payload, "allow_external": True}).status_code == 200
+    operation = ai_operations.register(project_id, "online-chat-owner", payload["model"])
+    ai_operations.begin(operation.id, project_id, "online-chat-owner", payload["model"])
+    ai_operations.cancel(operation.id, project_id, "online-chat-owner")
+    monkeypatch.setattr("app.ai_operations.unload_model", lambda model: pytest.fail("unloaded a local model"))
+    assert "may still process or charge" in ai_operations.finish_cancelled(operation)
+
+
 def test_model_import_requires_admin_and_valid_gguf():
     owner = dev_headers("model-import-owner")
     project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Import Project"}).json()["id"]
@@ -763,6 +1027,114 @@ def test_wbs_generation_processes_scope_batches_and_uses_supporting_sources(monk
     assert len(items) == 4
     assert items[2]["dependencies"] == ["Delivery / Work 1"]
     assert items[1]["effort_days"] == 2
+
+
+def test_online_wbs_batches_run_concurrently_and_keep_sources(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="checksum", extracted_text="scope")
+    chunks = [{"text": f"Work {number}", "page_number": None} for number in range(3)]
+    monkeypatch.setattr("app.wbs_service.document_chunks", lambda document: chunks)
+    monkeypatch.setattr("app.wbs_service.BATCH_CHARACTERS", 8)
+    monkeypatch.setattr(settings, "gemini_model", "test")
+    configs = provider_configs()
+    configs["gemini"] = {"key": "synthetic-project-key", "model": "test", "source": "project"}
+    barrier = threading.Barrier(3)
+
+    def fake_post(url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "Bearer synthetic-project-key"
+        body = json.loads(kwargs["json"]["messages"][1]["content"])
+        if "scope_passages" in body:
+            assert ai_operations.parallel_operation() is operation
+            barrier.wait(timeout=5)
+            part = body["scope_passages"][0]
+            result = {"items": [{
+                "group": "Delivery", "title": part["text"], "description": "", "effort_days": 1,
+                "primary_source": part["id"], "additional_sources": [],
+            }]}
+        else:
+            result = {f"item_{index}": [] for index in range(2, len(body["work_packages"]) + 1)}
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}],
+        }, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("app.online_ai_service.post", fake_post)
+    operation = ai_operations.register("project", "owner", "online/gemini/test")
+    ai_operations.begin(operation.id, "project", "owner", operation.model)
+    try:
+        with SessionLocal() as db, ai_operations.activate(operation), use_provider_configs(configs):
+            _, sources, items = generate_wbs(scope, [], operation.model, db)
+    finally:
+        ai_operations.release(operation)
+    assert [item["title"] for item in items[1:]] == ["Work 0", "Work 1", "Work 2"]
+    assert len(sources) == 3
+    assert [item["source_ids"] for item in items[1:]] == [["S1"], ["S2"], ["S3"]]
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_parallel_online_wbs_stop_and_failure_interrupt_inflight_requests(tmp_path, monkeypatch, stop):
+    entered = threading.Event()
+    finish = threading.Event()
+    lock = threading.Lock()
+    count = 0
+
+    class BlockingProvider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal count
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            source = json.loads(body["messages"][1]["content"])["scope_passages"][0]["id"]
+            with lock:
+                count += 1
+                if count == 3:
+                    entered.set()
+            if not stop and source == "S1":
+                entered.wait(10)
+                self.send_response(503)
+                self.end_headers()
+            else:
+                finish.wait(10)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BlockingProvider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+        monkeypatch.setattr(settings, "gemini_api_key", SecretStr("test-key"))
+        monkeypatch.setattr(settings, "gemini_model", "test-model")
+        monkeypatch.setitem(
+            PROVIDERS, "gemini",
+            ("Gemini / Google", f"http://127.0.0.1:{server.server_port}"),
+        )
+        monkeypatch.setattr("app.wbs_service.BATCH_CHARACTERS", 8)
+        monkeypatch.setattr("app.wbs_service.document_chunks", lambda document: [
+            {"text": f"Work {number}", "page_number": None} for number in range(3)
+        ])
+        owner = dev_headers(f"parallel-stop-{stop}")
+        project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Parallel stop"}).json()["id"]
+        base = f"/api/v1/projects/{project_id}"
+        document_id = client.post(f"{base}/documents", headers=owner,
+                                  files={"file": ("scope.txt", b"Work", "text/plain")}).json()["id"]
+        model = "online/gemini/test-model"
+        operation_id = client.post(f"{base}/ai/operations", headers=owner, json={"model": model}).json()["id"]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = executor.submit(client.post, f"{base}/wbs/drafts", headers=owner, json={
+                "scope_document_id": document_id, "model": model, "allow_external": True,
+                "operation_id": operation_id,
+            })
+            assert entered.wait(10)
+            if stop:
+                assert client.post(f"{base}/ai/operations/{operation_id}/stop", headers=owner).status_code == 202
+            response = request.result(timeout=5)
+        assert response.status_code == (409 if stop else 503)
+        assert ("may still process or charge" if stop else "HTTP 503") in response.json()["detail"]
+        assert client.get(f"{base}/wbs/drafts", headers=owner).json() == []
+    finally:
+        finish.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_wbs_generation_rejects_unsupported_source_references(monkeypatch):

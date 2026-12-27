@@ -15,6 +15,7 @@ from app.ollama_service import model_name, unload_model
 
 logger = logging.getLogger(__name__)
 _current_operation = contextvars.ContextVar("ai_operation", default=None)
+_parallel_abort = contextvars.ContextVar("ai_parallel_abort", default=None)
 _registry_lock = threading.RLock()
 _operations = {}
 _unloading = set()
@@ -25,6 +26,10 @@ class OperationCancelled(Exception):
 
 
 class OperationError(Exception):
+    pass
+
+
+class ParallelRequestAborted(Exception):
     pass
 
 
@@ -39,7 +44,7 @@ class Operation:
         self.started = False
         self.finished = False
         self.cancelled = False
-        self.cancel_http = None
+        self.cancel_http = set()
 
     def check(self):
         with self.lock:
@@ -51,8 +56,8 @@ class Operation:
             if self.finished:
                 raise OperationError("This request has already finished.")
             self.cancelled = True
-            if self.cancel_http:
-                self.cancel_http()
+            for cancel_request in tuple(self.cancel_http):
+                cancel_request()
 
     @contextmanager
     def commit_guard(self):
@@ -102,6 +107,9 @@ def release(operation):
 
 
 def finish_cancelled(operation):
+    if operation.model.startswith("online/"):
+        release(operation)
+        return "Stopped. The provider may still process or charge for the request."
     with _registry_lock:
         other_requests = any(
             item is not operation and model_name(item.model) == model_name(operation.model)
@@ -139,10 +147,31 @@ def check_cancelled():
         operation.check()
 
 
+def parallel_operation():
+    return _current_operation.get()
+
+
+@contextmanager
+def parallel_abort(event):
+    token = _parallel_abort.set(event)
+    try:
+        yield
+    finally:
+        _parallel_abort.reset(token)
+
+
+def abort_parallel(operation, event):
+    with operation.lock:
+        event.set()
+        for cancel_request in tuple(operation.cancel_http):
+            cancel_request()
+
+
 def post(url, **kwargs):
     operation = _current_operation.get()
     if operation is None:
         return httpx.post(url, **kwargs)
+    abort_event = _parallel_abort.get()
 
     async def request():
         operation.check()
@@ -150,20 +179,25 @@ def post(url, **kwargs):
             timeout=kwargs.pop("timeout", None), trust_env=kwargs.pop("trust_env", True)
         ) as client:
             loop = asyncio.get_running_loop()
-            task = asyncio.create_task(client.post(url, **kwargs))
             with operation.lock:
                 operation.check()
-                operation.cancel_http = lambda: loop.call_soon_threadsafe(task.cancel)
+                if abort_event is not None and abort_event.is_set():
+                    raise ParallelRequestAborted()
+                task = asyncio.create_task(client.post(url, **kwargs))
+                cancel_request = lambda: loop.call_soon_threadsafe(task.cancel)
+                operation.cancel_http.add(cancel_request)
             try:
                 try:
                     response = await task
                 except asyncio.CancelledError as error:
                     operation.check()
+                    if abort_event is not None and abort_event.is_set():
+                        raise ParallelRequestAborted() from error
                     raise error
                 operation.check()
                 return response
             finally:
                 with operation.lock:
-                    operation.cancel_http = None
+                    operation.cancel_http.discard(cancel_request)
 
     return asyncio.run(request())

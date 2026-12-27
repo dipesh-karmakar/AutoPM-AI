@@ -51,7 +51,7 @@ This does not remove copies from backups. Search matches an exact word or phrase
 (ignoring case) in extracted text; it does not yet answer questions. Image-only PDFs
 need OCR, which is not yet available.
 
-## Local document questions
+## AI document questions
 
 The optional AI service uses Ollama on an NVIDIA GPU. Install the NVIDIA driver
 and NVIDIA Container Toolkit before starting it. The following models can be
@@ -78,9 +78,10 @@ mapping also exposes it on other host interfaces; Ollama's API is unauthenticate
 so restrict network access with a firewall if needed.
 
 Open a project and select **Documents** to configure the model below the upload
-panel and ask about its files. Questions, recent conversation and document passages
-are sent to the local Ollama container, not a cloud model. The
-model selector chooses an installed model for the current question; the choice is
+panel and ask about its files. With a local model, questions, recent conversation
+and document passages are sent to the local Ollama container. Online models are
+optional and send content to their provider after confirmation (see below). The
+model selector chooses the model for the current question; the choice is
 not saved when leaving the page. The default is configured with `OLLAMA_MODEL`;
 `OLLAMA_EMBEDDING_MODEL` defaults to `nomic-embed-text:latest` and must be installed
 separately as shown above. The embedding model is not a selectable chat model.
@@ -133,9 +134,50 @@ information. Draft documents are included and labelled; check the passages befor
 relying on an answer. Development authentication and document handling are not
 production-ready.
 
+### Optional online AI
+
+The project model panel supports ChatGPT/OpenAI, Claude/Anthropic, Gemini/Google,
+and Grok/xAI for document questions and WBS generation. Each needs its own API
+account, API key and model access; a consumer chat subscription does not
+necessarily include API access. API use may incur charges.
+
+In **Documents** or **WBS**, open **AI model → Online provider setup**. A project
+admin can select a provider, enter its model ID and API key, then save. Project
+members can use the configured model; the key is never displayed again. Leave
+the key blank when editing an existing project configuration to keep it, or
+remove the project key using the button.
+
+**Development only:** project keys are stored **unencrypted in the database**,
+including its backups. Anyone with database access can read them. Development
+authentication trusts a user-supplied identity and is not secure against other
+users; use only on a trusted local machine and network. Do not use this key
+storage for production or sensitive credentials. In-app key storage is disabled
+when development authentication is disabled. A production deployment needs a
+proper secrets manager, authenticated authorization and HTTPS.
+
+Existing server-wide keys in `.env` remain supported and are available across
+projects. A project configuration overrides its corresponding server-wide key;
+removing it exposes the server-wide configuration again if present. See
+`.env.example` for the optional server settings. Changing `.env` requires
+recreating the backend, interrupting active requests. Model availability, pricing,
+retention policies and supported features depend on the provider and account.
+
+Before each online request, confirm that sending project content is permitted.
+WBS generation sends extracted scope text and matching supporting passages;
+document chat sends the question, recent chat history and matching passages.
+Provider data handling and billing policies apply. Local Ollama embeddings are
+still required for document chat and supporting-document search. Stopping an
+online request closes the app's connection, but the provider may continue
+processing or charge for it.
+In the app, online WBS generation processes up to three scope batches concurrently. This can
+reduce waiting time but may increase provider rate-limit errors, and workstream
+grouping can differ from sequential generation. All scope text is still processed.
+Backend logs record provider request durations and WBS phase timings and counts,
+but not the request content or API keys.
+
 ## Draft WBS
 
-Open a project, select **WBS**, and choose a local model in the AI model panel.
+Open a project, select **WBS**, and choose a local or configured online model in the AI model panel.
 The model selection is shared with **Documents**. Choose one primary scope document
 and optionally supporting documents.
 All extracted scope text is processed in batches; relevant supporting passages are
@@ -143,8 +185,8 @@ retrieved for each batch. Supporting-document searches are prepared together to
 reduce repeated embedding requests. Generation can take a long time for larger documents and creates a new saved
 draft version without replacing earlier versions.
 
-While WBS generation or document chat is running, **Stop** in WBS or **Stop & unload**
-in chat cancels the request and then attempts to unload its selected model. A stopped WBS is not
+While WBS generation or document chat is running, **Stop** cancels the request.
+For local models it also attempts to unload the selected model. A stopped WBS is not
 saved, and existing drafts and unsaved edits remain intact. Stopping can take
 longer during document extraction. The result reports if unloading fails or
 another tracked application request is using the model. Ollama is shared with

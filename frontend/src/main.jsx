@@ -105,7 +105,7 @@ function ProjectsPage({ projects, loading, openProject }) {
   );
 }
 
-function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, documentPanels, models, model, setModel, modelsLoading, modelError, setModelError, loadModels }) {
+function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, documentPanels, models, providers, model, setModel, modelsLoading, modelError, setModelError, loadModels }) {
   const aiOperation = useAiOperation(api, projectId);
   const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState([]);
@@ -141,6 +141,8 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
       setError("Enter a question with at least 2 characters.");
       return;
     }
+    const online = model.startsWith("online/");
+    if (online && !window.confirm("Send this question, recent chat history and matching document passages to the selected online provider? Provider charges and data policies apply.")) return;
     setError("");
     setQuestion("");
     setMessages((current) => [...current, { question: text, model, status: "pending" }]);
@@ -152,7 +154,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     const requestId = ++answerRequest.current;
     try {
       const answer = await aiOperation.run(`/api/v1/projects/${projectId}/knowledge/answer`, {
-        question: text, model, history,
+        question: text, model, history, allow_external: online,
       });
       if (requestId === answerRequest.current) {
         setMessages((current) => current.map((message, index) => (
@@ -176,7 +178,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     <section className="document-layout">
     <div className="document-sidebar">
     {uploadPanel}
-    <ModelPanel apiUrl={API_URL} projectId={projectId} canImport={canImport} models={models} model={model}
+    <ModelPanel apiUrl={API_URL} projectId={projectId} canImport={canImport} models={models} providers={providers} model={model}
       setModel={setModel} modelsLoading={modelsLoading} modelError={modelError} setModelError={setModelError}
       loadModels={loadModels} disabled={asking} />
     </div>
@@ -185,7 +187,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     <section className="panel knowledge-panel" aria-labelledby="knowledge-heading">
       <div className="chat-heading">
         <div>
-          <p className="eyebrow">LOCAL AI ASSISTANT</p>
+          <p className="eyebrow">AI ASSISTANT</p>
           <h2 id="knowledge-heading">Ask about project documents</h2>
         </div>
         <button className="secondary chat-clear" type="button" disabled={!messages.length || asking} onClick={() => { setMessages([]); setError(""); }}>Clear chat</button>
@@ -209,7 +211,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
               <span className="chat-avatar" aria-hidden="true">AI</span>
               <div className="chat-response-content">
                 <span className="chat-label">AI assistant</span>
-                {message.status === "pending" && <p className="chat-pending">Searching documents and preparing an answer. Loading a large model or indexing may take several minutes...</p>}
+                {message.status === "pending" && <p className="chat-pending">Searching documents and preparing an answer. Indexing or model processing may take several minutes...</p>}
                 {message.status === "error" && <p className="alert" role="alert">{message.error}</p>}
                 {message.status === "stopped" && <p className="hint" role="status">{message.error}</p>}
                 {message.status === "complete" && (
@@ -273,7 +275,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
           {asking ? (
             <button className="secondary" type="button" disabled={!aiOperation.canStop}
               onClick={async () => { const message = await aiOperation.stop(); if (message) setError(message); }}>
-              {aiOperation.stopping ? "Stopping..." : "Stop & unload"}
+              {aiOperation.stopping ? "Stopping..." : model.startsWith("online/") ? "Stop" : "Stop & unload"}
             </button>
           ) : <button className="primary" type="submit" disabled={!model || modelsLoading}>Send</button>}
         </div>
@@ -286,7 +288,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
   );
 }
 
-function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, models, model, setModel, modelsLoading, modelError, setModelError, loadModels }) {
+function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, models, providers, model, setModel, modelsLoading, modelError, setModelError, loadModels }) {
   const uploadPanel = (
       <form className="panel upload-panel" onSubmit={uploadDocument}>
         <h2>Upload document</h2>
@@ -368,6 +370,7 @@ function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, upl
       uploadPanel={uploadPanel}
       documentPanels={documentPanels}
       models={models}
+      providers={providers}
       model={model}
       setModel={setModel}
       modelsLoading={modelsLoading}
@@ -383,6 +386,7 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
   const [documentsOpenedFor, setDocumentsOpenedFor] = useState(null);
   const [wbsOpenedFor, setWbsOpenedFor] = useState(null);
   const [models, setModels] = useState([]);
+  const [providers, setProviders] = useState([]);
   const [model, setModel] = useState("");
   const [modelsLoading, setModelsLoading] = useState(true);
   const [modelError, setModelError] = useState("");
@@ -393,9 +397,12 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
     try {
       const data = await api(`/api/v1/projects/${project.id}/models`);
       setModels(data.models);
+      setProviders(data.providers || []);
+      if (data.local_error) setModelError(data.local_error);
       setModel((current) => {
         const names = data.models.map((item) => item.name);
-        return [preferred, current, data.default, names[0]].find((name) => names.includes(name)) || "";
+        const firstLocal = data.models.find((item) => !item.online)?.name;
+        return [preferred, current, data.default, firstLocal].find((name) => names.includes(name)) || "";
       });
     } catch (err) {
       setModels([]);
@@ -449,6 +456,7 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
             deleteDocument={deleteDocument}
             deletingDocumentId={deletingDocumentId}
             models={models}
+            providers={providers}
             model={model}
             setModel={setModel}
             modelsLoading={modelsLoading}
@@ -469,7 +477,7 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
             model={model}
             modelsLoading={modelsLoading}
             renderModelPanel={(disabled) => (
-              <ModelPanel apiUrl={API_URL} projectId={project.id} canImport={canImport} models={models} model={model}
+              <ModelPanel apiUrl={API_URL} projectId={project.id} canImport={canImport} models={models} providers={providers} model={model}
                 setModel={setModel} modelsLoading={modelsLoading} modelError={modelError} setModelError={setModelError}
                 loadModels={loadModels} disabled={disabled} />
             )}

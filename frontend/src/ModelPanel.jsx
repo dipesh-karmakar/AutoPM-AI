@@ -1,10 +1,71 @@
 import React, { useState } from "react";
 
-export default function ModelPanel({ apiUrl, projectId, canImport, models, model, setModel, modelsLoading, modelError, setModelError, loadModels, disabled }) {
+export default function ModelPanel({ apiUrl, projectId, canImport, models, providers, model, setModel, modelsLoading, modelError, setModelError, loadModels, disabled }) {
   const [modelFile, setModelFile] = useState(null);
   const [templateModel, setTemplateModel] = useState("");
   const [importing, setImporting] = useState(false);
   const [importMessage, setImportMessage] = useState("");
+  const [providerId, setProviderId] = useState("");
+  const [providerModel, setProviderModel] = useState("");
+  const [providerKey, setProviderKey] = useState("");
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [providerMessage, setProviderMessage] = useState("");
+  const localModels = models.filter((item) => !item.online);
+  const onlineModels = models.filter((item) => item.online);
+  const selectedProvider = providers.find((item) => item.id === providerId);
+
+  function chooseProvider(id) {
+    setProviderId(id);
+    setProviderModel(providers.find((item) => item.id === id)?.model || "");
+    setProviderKey("");
+    setProviderMessage("");
+  }
+
+  async function saveProvider(event) {
+    event.preventDefault();
+    setModelError("");
+    setProviderMessage("");
+    setSavingProvider(true);
+    try {
+      const response = await fetch(`${apiUrl}/api/v1/projects/${projectId}/models/providers/${providerId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Dev-User": "demo-project-manager" },
+        body: JSON.stringify({ model: providerModel.trim(), api_key: providerKey || null }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Invalid provider settings.");
+      setProviderKey("");
+      await loadModels(`online/${providerId}/${providerModel.trim()}`);
+      setProviderMessage("Provider settings saved for this project.");
+    } catch (err) {
+      setModelError(err.message);
+    } finally {
+      setSavingProvider(false);
+    }
+  }
+
+  async function removeProvider() {
+    if (!window.confirm("Remove this project's API key and model settings? A server-wide provider may still be available.")) return;
+    setModelError("");
+    setProviderMessage("");
+    setSavingProvider(true);
+    try {
+      const response = await fetch(`${apiUrl}/api/v1/projects/${projectId}/models/providers/${providerId}`, {
+        method: "DELETE", headers: { "X-Dev-User": "demo-project-manager" },
+      });
+      if (!response.ok) {
+        const data = await response.json();
+        throw new Error(typeof data.detail === "string" ? data.detail : "Could not remove provider settings.");
+      }
+      setProviderKey("");
+      await loadModels();
+      setProviderMessage("Project provider settings removed.");
+    } catch (err) {
+      setModelError(err.message);
+    } finally {
+      setSavingProvider(false);
+    }
+  }
 
   async function importModel(event) {
     event.preventDefault();
@@ -56,12 +117,45 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, model
         <label>
           AI model
           <select value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsLoading || !models.length || disabled || importing}>
-            {!models.length && <option value="">{modelsLoading ? "Loading models..." : "No local models available"}</option>}
-            {models.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
+            {!model && <option value="">{modelsLoading ? "Loading models..." : "Select a model"}</option>}
+            {localModels.length > 0 && <optgroup label="Local models">
+              {localModels.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
+            </optgroup>}
+            {onlineModels.length > 0 && <optgroup label="Online providers">
+              {onlineModels.map((item) => <option value={item.name} key={item.name}>{item.label}</option>)}
+            </optgroup>}
           </select>
         </label>
         <button className="secondary" type="button" onClick={() => loadModels()} disabled={modelsLoading || disabled || importing}>Refresh models</button>
       </div>
+      {model.startsWith("online/") && <p className="hint">Online requests send project content to the selected provider and may incur charges.</p>}
+      <details className="model-import">
+        <summary>Online provider setup</summary>
+        <p className="hint">Project keys are stored unencrypted in the database, shared with project members, and intended for development only. Use a trusted local connection. Provider charges and data policies apply; document search still uses local Ollama embeddings.</p>
+        {providers.map((provider) => <p className="hint" key={provider.id}>{provider.label}: {provider.configured ? `Configured (${provider.source === "project" ? "project" : "server-wide"})` : "Not configured"}</p>)}
+        {canImport && providers.some((provider) => provider.editable) ? (
+          <form onSubmit={saveProvider}>
+            <div className="import-fields">
+              <label>Provider
+                <select value={providerId} onChange={(event) => chooseProvider(event.target.value)} disabled={disabled || savingProvider} required>
+                  <option value="">Select a provider</option>
+                  {providers.map((provider) => <option value={provider.id} key={provider.id}>{provider.label}</option>)}
+                </select>
+              </label>
+              <label>Model ID
+                <input value={providerModel} onChange={(event) => setProviderModel(event.target.value)} disabled={!providerId || disabled || savingProvider} maxLength={180} required />
+              </label>
+              <label>API key
+                <input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} disabled={!providerId || disabled || savingProvider} required={selectedProvider?.source !== "project"} />
+              </label>
+            </div>
+            {selectedProvider?.source === "project" && <p className="hint">Leave the API key blank to keep the existing key.</p>}
+            <button type="submit" className="secondary" disabled={!providerId || disabled || savingProvider}>{savingProvider ? "Saving..." : "Save provider"}</button>
+            {selectedProvider?.source === "project" && <button type="button" className="secondary" onClick={removeProvider} disabled={disabled || savingProvider}>Remove project key</button>}
+          </form>
+        ) : <p className="hint">{canImport ? "In-app key storage is available only in development mode." : "Only project admins can change provider settings."}</p>}
+        {providerMessage && <p className="hint" role="status">{providerMessage}</p>}
+      </details>
       {modelError && <p className="alert" role="alert">{modelError}</p>}
       {importMessage && <p className="hint" role="status">{importMessage}</p>}
       {canImport && (
@@ -74,7 +168,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, model
               <label>Chat template (same model family)
                 <select value={templateModel} onChange={(event) => setTemplateModel(event.target.value)} disabled={disabled || importing} required>
                   <option value="">Select a template model</option>
-                  {models.map((item) => <option value={item.name} key={item.name}>{item.name}</option>)}
+                  {localModels.map((item) => <option value={item.name} key={item.name}>{item.name}</option>)}
                 </select>
               </label>
             </div>

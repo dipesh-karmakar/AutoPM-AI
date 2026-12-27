@@ -8,7 +8,7 @@
 
 from datetime import datetime
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 
 class OrganizationOut(BaseModel):
@@ -107,6 +107,7 @@ class KnowledgeQuestion(BaseModel):
     question: str = Field(min_length=2, max_length=1000)
     model: str | None = Field(default=None, min_length=1, max_length=200)
     operation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    allow_external: bool = False
     history: list[KnowledgeTurn] = Field(default_factory=list, max_length=3)
 
     @field_validator("question", mode="before")
@@ -136,11 +137,17 @@ class AIOperationCreate(BaseModel):
     model: str = Field(min_length=1, max_length=200)
 
 
+class ProjectAIProviderUpdate(BaseModel):
+    model: str = Field(min_length=1, max_length=180, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+    api_key: SecretStr | None = None
+
+
 class WBSGenerate(BaseModel):
     scope_document_id: str = Field(min_length=1, max_length=36)
     supporting_document_ids: list[str] = Field(default_factory=list)
     model: str = Field(min_length=1, max_length=200)
     operation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    allow_external: bool = False
 
     @model_validator(mode="after")
     def unique_documents(self):
