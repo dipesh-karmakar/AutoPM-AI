@@ -64,7 +64,9 @@ panel and ask about its files. Questions
 and selected passages are sent to the local Ollama container, not a cloud model. The
 model selector chooses an installed model for the current question; the choice is
 not saved when leaving the page. The default is configured with `OLLAMA_MODEL`.
-The answer and collapsible source passages appear in a separate panel. Model thought
+Questions and answers appear together in a chat-style panel with collapsible source
+passages. The chat is temporary and each question is answered independently; previous
+messages are not sent as context. Model thought
 traces and internet search are not currently available; generated links are not verified.
 Project administrators can also browse for a trusted, single-file GGUF model up to
 12 GiB and import it. Choose an installed chat-template model from the **same model

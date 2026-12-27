@@ -103,9 +103,10 @@ function ProjectsPage({ projects, loading, openProject }) {
 
 function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
   const [question, setQuestion] = useState("");
-  const [result, setResult] = useState(null);
+  const [messages, setMessages] = useState([]);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState("");
+  const conversationRef = useRef(null);
   const [models, setModels] = useState([]);
   const [model, setModel] = useState("");
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -137,6 +138,11 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
   useEffect(() => {
     loadModels();
   }, [projectId]);
+
+  useEffect(() => {
+    const conversation = conversationRef.current;
+    if (conversation) conversation.scrollTop = conversation.scrollHeight;
+  }, [messages.length]);
 
   async function importModel(event) {
     event.preventDefault();
@@ -183,20 +189,24 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
     const text = question.trim();
     if (text.length < 2) {
       setError("Enter a question with at least 2 characters.");
-      setResult(null);
       return;
     }
     setError("");
-    setResult(null);
+    setQuestion("");
+    setMessages((current) => [...current, { question: text, model, status: "pending" }]);
     setAsking(true);
     try {
       const answer = await api(`/api/v1/projects/${projectId}/knowledge/answer`, {
         method: "POST",
         body: JSON.stringify({ question: text, model }),
       });
-      setResult({ ...answer, question: text, model });
+      setMessages((current) => current.map((message, index) => (
+        index === current.length - 1 ? { ...message, ...answer, status: "complete" } : message
+      )));
     } catch (err) {
-      setError(err.message);
+      setMessages((current) => current.map((message, index) => (
+        index === current.length - 1 ? { ...message, error: err.message, status: "error" } : message
+      )));
     } finally {
       setAsking(false);
     }
@@ -214,7 +224,7 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
       <div className="model-settings">
         <label>
           AI model
-          <select value={model} onChange={(event) => { setModel(event.target.value); setResult(null); setError(""); }} disabled={modelsLoading || !models.length || asking}>
+          <select value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsLoading || !models.length || asking}>
             {!models.length && <option value="">{modelsLoading ? "Loading models..." : "No local models available"}</option>}
             {models.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
           </select>
@@ -245,55 +255,90 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
     </div>
     <div className="document-content">
     {documentPanels}
-    <section className="panel knowledge-panel">
-      <div className="panel-heading">
-        <div><p className="eyebrow">LOCAL AI ASSISTANT</p><h2>Ask about project documents</h2></div>
+    <section className="panel knowledge-panel" aria-labelledby="knowledge-heading">
+      <div className="chat-heading">
+        <div>
+          <p className="eyebrow">LOCAL AI ASSISTANT</p>
+          <h2 id="knowledge-heading">Ask about project documents</h2>
+        </div>
+        <button className="secondary chat-clear" type="button" disabled={!messages.length || asking} onClick={() => { setMessages([]); setError(""); }}>Clear chat</button>
       </div>
-      <p className="hint">Answers use matching passages from this project. Verify the sources, especially drafts. Internet search is not connected; links in answers are not verified.</p>
-      <form onSubmit={askQuestion}>
-        <label>
-          Your question
-          <input value={question} onChange={(event) => setQuestion(event.target.value)} maxLength={1000} placeholder="What is the scope for eCall?" />
-        </label>
-        <button className="primary" type="submit" disabled={asking || !model || modelsLoading}>{asking ? "Preparing answer..." : "Ask"}</button>
-      </form>
-    </section>
-    <section className="panel knowledge-answer" aria-labelledby="answer-heading">
-      <h2 id="answer-heading">AI-generated answer</h2>
-      <div aria-live="polite">
-        {asking && <p className="hint">Searching passages and preparing an answer. This may take a moment.</p>}
-        {error && <p className="alert" role="alert">{error}</p>}
-        {!asking && !error && !result && <p className="empty">Your answer will appear here after you ask a question.</p>}
-        {result && (
-          <div>
-            <p className="hint">Question: {result.question}</p>
-            {!result.sources.length && <h3>No matching passages</h3>}
-            <p>{result.answer}</p>
-            {result.sources.length > 0 && (
-              <>
-                <details className="answer-details">
-                  <summary>Source passages ({result.sources.length})</summary>
-                  <div className="answer-details-content" role="region" aria-label="Source passages" tabIndex={0}>
-                    {result.sources.map((source, index) => (
-                      <article key={`${source.document_id}-${index}`}>
-                        <h4>[{index + 1}] {source.document_name}</h4>
-                        <p className="hint">v{source.version} · {source.approval_status}</p>
-                        <p>{source.text}</p>
-                      </article>
-                    ))}
-                  </div>
-                </details>
-                <details className="answer-details">
-                  <summary>AI model thought</summary>
-                  <div className="answer-details-content" role="region" aria-label="AI model thought" tabIndex={0}>
-                    <p>Model thought traces are not available in this app. The answer was generated using {result.model} and keyword-matched document passages.</p>
-                  </div>
-                </details>
-              </>
-            )}
+      <p className="hint chat-disclaimer">Answers use matching project passages. Verify sources, especially drafts. Internet search is not connected; generated links are unverified.</p>
+      <div className="chat-conversation" role="log" aria-label="Document question conversation" aria-live="polite" tabIndex={0} ref={conversationRef}>
+        {messages.length === 0 && (
+          <div className="chat-empty">
+            <span className="chat-avatar" aria-hidden="true">AI</span>
+            <h3>What would you like to know?</h3>
+            <p>Ask a question about the documents in this project.</p>
           </div>
         )}
+        {messages.map((message, index) => (
+          <div className="chat-exchange" key={index}>
+            <div className="chat-user">
+              <span className="chat-label">You</span>
+              <p>{message.question}</p>
+            </div>
+            <div className="chat-response">
+              <span className="chat-avatar" aria-hidden="true">AI</span>
+              <div className="chat-response-content">
+                <span className="chat-label">AI assistant</span>
+                {message.status === "pending" && <p className="chat-pending">Searching documents and preparing an answer...</p>}
+                {message.status === "error" && <p className="alert" role="alert">{message.error}</p>}
+                {message.status === "complete" && (
+                  <>
+                    {!message.sources.length && <h3>No matching passages</h3>}
+                    <p className="chat-answer">{message.answer}</p>
+                    {message.sources.length > 0 && (
+                      <>
+                        <details className="answer-details">
+                          <summary>Source passages ({message.sources.length})</summary>
+                          <div className="answer-details-content" role="region" aria-label="Source passages" tabIndex={0}>
+                            {message.sources.map((source, sourceIndex) => (
+                              <article key={`${source.document_id}-${sourceIndex}`}>
+                                <h4>[{sourceIndex + 1}] {source.document_name}</h4>
+                                <p className="hint">v{source.version} · {source.approval_status}</p>
+                                <p>{source.text}</p>
+                              </article>
+                            ))}
+                          </div>
+                        </details>
+                        <details className="answer-details">
+                          <summary>AI model thought</summary>
+                          <div className="answer-details-content" role="region" aria-label="AI model thought" tabIndex={0}>
+                            <p>Model thought traces are not available in this app. The answer was generated using {message.model} and keyword-matched document passages.</p>
+                          </div>
+                        </details>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        ))}
       </div>
+      <form className="chat-composer" onSubmit={askQuestion}>
+        <label htmlFor="document-question">Your question</label>
+        <div className="chat-input-row">
+          <textarea
+            id="document-question"
+            value={question}
+            onChange={(event) => { setQuestion(event.target.value); setError(""); }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                if (!asking && model && !modelsLoading) event.currentTarget.form.requestSubmit();
+              }
+            }}
+            maxLength={1000}
+            rows={2}
+            placeholder="Ask a question about your project documents..."
+          />
+          <button className="primary" type="submit" disabled={asking || !model || modelsLoading}>{asking ? "Preparing..." : "Send"}</button>
+        </div>
+        {error && <p className="alert" role="alert">{error}</p>}
+        <p className="chat-footnote">Each question is answered independently. Enter to send; Shift+Enter for a new line.</p>
+      </form>
     </section>
     </div>
     </section>
