@@ -1,0 +1,18 @@
+# @file      requirements.txt
+# @brief     Python packages used by the AutoPM-AI backend.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-27
+# @version   1.0.0
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+sqlalchemy==2.0.41
+psycopg[binary]==3.2.9
+pydantic-settings==2.9.1
+python-jose[cryptography]==3.5.0
+httpx==0.28.1
+alembic==1.16.1
+pytest==8.4.0
+

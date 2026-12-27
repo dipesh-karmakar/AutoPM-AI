@@ -1,0 +1,55 @@
+/*
+# @file      styles.css
+# @brief     Provides simple styles for the AutoPM-AI command centre.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-27
+# @version   1.0.0
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+*/
+
+:root {
+  font-family: Inter, system-ui, -apple-system, Segoe UI, sans-serif;
+  color: #18304a;
+  background: #eef3f8;
+  font-synthesis: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.app-shell { display: grid; grid-template-columns: 230px 1fr; min-height: 100vh; }
+aside { background: #102a43; color: white; padding: 28px 18px; display: flex; flex-direction: column; }
+.brand { font-size: 21px; font-weight: 800; padding: 0 10px 30px; }
+.brand span { color: #55c2ff; }
+nav { display: grid; gap: 6px; }
+nav button { border: 0; background: transparent; color: #bed0e0; text-align: left; padding: 12px; border-radius: 8px; }
+nav button.active { background: #1d4e78; color: white; }
+.profile { margin-top: auto; border-top: 1px solid #31526f; padding: 18px 10px 0; font-size: 13px; }
+main { padding: 36px 44px; }
+header { display: flex; justify-content: space-between; align-items: end; margin-bottom: 28px; }
+.eyebrow { margin: 0 0 4px; color: #6b7f93; font-size: 12px; letter-spacing: 1.4px; }
+h1, h2, h3 { margin-top: 0; }
+h1 { margin-bottom: 0; }
+.status { background: #dff6ec; color: #16704d; border-radius: 20px; padding: 8px 12px; font-size: 12px; font-weight: 700; }
+.metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 14px; }
+.metrics article { background: white; padding: 18px; border-radius: 10px; border: 1px solid #dde6ee; display: grid; gap: 12px; }
+.metrics span { color: #6b7f93; font-size: 13px; }
+.metrics strong { font-size: 28px; }
+.grid { display: grid; grid-template-columns: 380px 1fr; gap: 14px; }
+.panel { background: white; border: 1px solid #dde6ee; border-radius: 10px; padding: 20px; }
+.panel h2 { font-size: 17px; }
+label { display: grid; gap: 7px; color: #52697e; font-size: 13px; margin-bottom: 14px; }
+input { border: 1px solid #cbd8e4; border-radius: 7px; padding: 11px; font-size: 14px; }
+.primary { width: 100%; border: 0; border-radius: 7px; background: #176b87; color: white; padding: 11px; font-weight: 700; }
+.project-list article { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #edf1f5; padding: 14px 4px; }
+.project-list h3 { margin: 0 0 4px; font-size: 15px; }
+.project-list p { margin: 0; color: #7a8a99; font-size: 13px; }
+.project-list article span { color: #16704d; background: #dff6ec; border-radius: 20px; padding: 6px 9px; font-size: 11px; }
+.empty { color: #7a8a99; }
+.alert { background: #fff1f0; border: 1px solid #f2b8b5; color: #9d2b25; border-radius: 8px; padding: 12px; margin-bottom: 14px; }
+@media (max-width: 900px) {
+  .app-shell { grid-template-columns: 1fr; }
+  aside { display: none; }
+  main { padding: 24px; }
+  .metrics { grid-template-columns: repeat(2, 1fr); }
+  .grid { grid-template-columns: 1fr; }
+}

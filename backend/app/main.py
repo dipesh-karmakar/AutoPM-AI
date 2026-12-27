@@ -1,0 +1,248 @@
+# @file      main.py
+# @brief     Runs the AutoPM-AI backend API and simple dashboard endpoints.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-27
+# @version   1.0.0
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+
+import uuid
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from app.access import ensure_user, require_project_role
+from app.auth import Identity, get_identity
+from app.config import settings
+from app.database import Base, engine, get_db
+from app.models import AuditEvent, Membership, Organization, Project, User
+from app.schemas import (
+    AuditOut,
+    MembershipCreate,
+    MembershipOut,
+    OrganizationCreate,
+    OrganizationOut,
+    ProjectCreate,
+    ProjectOut,
+    ProjectUpdate,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="AutoPM AI", version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
+    db.execute(__import__("sqlalchemy").text("SELECT 1"))
+    return {"status": "ok", "database": "ok"}
+
+
+def audit(
+    db: Session,
+    identity: Identity,
+    request: Request,
+    action: str,
+    target: str,
+    outcome: str,
+    organization_id: str | None = None,
+    project_id: str | None = None,
+    details: str | None = None,
+):
+    db.add(
+        AuditEvent(
+            organization_id=organization_id,
+            project_id=project_id,
+            actor_subject=identity.subject,
+            action=action,
+            target=target,
+            outcome=outcome,
+            request_id=getattr(request.state, "request_id", None),
+            details=details,
+        )
+    )
+    db.commit()
+
+
+@app.post("/api/v1/organizations", response_model=OrganizationOut)
+def create_organization(
+    payload: OrganizationCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    if not settings.dev_auth:
+        raise HTTPException(status_code=403, detail="Organization provisioning requires an administrator")
+    if db.query(Organization).filter(Organization.name == payload.name).first():
+        raise HTTPException(status_code=409, detail="Organization already exists")
+    organization = Organization(name=payload.name)
+    db.add(organization)
+    db.commit()
+    db.refresh(organization)
+    audit(db, identity, request, "organization.create", organization.id, "success", organization_id=organization.id)
+    return organization
+
+
+@app.get("/api/v1/me")
+def me(
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    organization, user = ensure_user(db, identity)
+    memberships = db.query(Membership).filter(Membership.user_id == user.id).all()
+    return {
+        "organization": OrganizationOut.model_validate(organization),
+        "user": {
+            "id": user.id,
+            "identity_subject": user.identity_subject,
+            "display_name": user.display_name,
+            "email": user.email,
+        },
+        "projects": [
+            {
+                "id": membership.project_id,
+                "role": membership.role,
+            }
+            for membership in memberships
+        ],
+    }
+
+
+@app.get("/api/v1/projects", response_model=list[ProjectOut])
+def list_projects(
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    organization, user = ensure_user(db, identity)
+    project_ids = [
+        membership.project_id
+        for membership in db.query(Membership).filter(Membership.user_id == user.id).all()
+    ]
+    if not project_ids:
+        return []
+    return (
+        db.query(Project)
+        .filter(Project.organization_id == organization.id, Project.id.in_(project_ids))
+        .order_by(Project.updated_at.desc())
+        .all()
+    )
+
+
+@app.post("/api/v1/projects", response_model=ProjectOut)
+def create_project(
+    payload: ProjectCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    organization, user = ensure_user(db, identity)
+    project = Project(organization_id=organization.id, **payload.model_dump())
+    db.add(project)
+    db.flush()
+    db.add(Membership(user_id=user.id, project_id=project.id, role="admin"))
+    db.commit()
+    db.refresh(project)
+    audit(db, identity, request, "project.create", project.id, "success", organization.id, project.id)
+    return project
+
+
+@app.get("/api/v1/projects/{project_id}", response_model=ProjectOut)
+def get_project(
+    project_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    _, _ = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+@app.patch("/api/v1/projects/{project_id}", response_model=ProjectOut)
+def update_project(
+    project_id: str,
+    payload: ProjectUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    _, _ = require_project_role(project_id, {"manager", "admin"}, db, identity)
+    project = db.get(Project, project_id)
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(project, field, value)
+    db.commit()
+    db.refresh(project)
+    audit(db, identity, request, "project.update", project.id, "success", project.organization_id, project.id)
+    return project
+
+
+@app.post("/api/v1/projects/{project_id}/memberships", response_model=MembershipOut)
+def add_membership(
+    project_id: str,
+    payload: MembershipCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    _, _ = require_project_role(project_id, {"admin"}, db, identity)
+    project = db.get(Project, project_id)
+    user = db.get(User, payload.user_id)
+    if project is None or user is None:
+        raise HTTPException(status_code=404, detail="Project or user not found")
+    if user.organization_id != project.organization_id:
+        raise HTTPException(status_code=403, detail="User belongs to another organization")
+    membership = (
+        db.query(Membership)
+        .filter(Membership.project_id == project_id, Membership.user_id == payload.user_id)
+        .first()
+    )
+    if membership:
+        membership.role = payload.role
+    else:
+        membership = Membership(project_id=project_id, user_id=payload.user_id, role=payload.role)
+        db.add(membership)
+    db.commit()
+    db.refresh(membership)
+    audit(db, identity, request, "membership.update", membership.id, "success", project.organization_id, project.id)
+    return membership
+
+
+@app.get("/api/v1/projects/{project_id}/audit", response_model=list[AuditOut])
+def project_audit(
+    project_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    _, _ = require_project_role(project_id, {"manager", "admin"}, db, identity)
+    return (
+        db.query(AuditEvent)
+        .filter(AuditEvent.project_id == project_id)
+        .order_by(AuditEvent.created_at.desc())
+        .limit(200)
+        .all()
+    )
+
