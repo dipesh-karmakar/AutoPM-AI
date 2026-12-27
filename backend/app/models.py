@@ -105,6 +105,21 @@ class DocumentSemanticIndex(Base):
     chunks: Mapped[list[dict]] = mapped_column(JSON)
 
 
+class WBSDraft(Base):
+    __tablename__ = "wbs_drafts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_value)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    model: Mapped[str] = mapped_column(String(200))
+    import_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    documents: Mapped[list[dict]] = mapped_column(JSON)
+    sources: Mapped[list[dict]] = mapped_column(JSON)
+    items: Mapped[list[dict]] = mapped_column(JSON)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_value)

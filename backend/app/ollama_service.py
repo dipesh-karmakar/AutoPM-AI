@@ -57,6 +57,24 @@ def embedding_model_digest() -> str:
     raise ValueError(f"Embedding model {expected} is not installed")
 
 
+def unload_model(model: str) -> None:
+    response = httpx.post(
+        f"{OLLAMA_URL}/api/generate", json={"model": model, "keep_alive": 0, "stream": False},
+        timeout=30, trust_env=False,
+    )
+    response.raise_for_status()
+    response = httpx.get(f"{OLLAMA_URL}/api/ps", timeout=10, trust_env=False)
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict) or not isinstance(result.get("models"), list):
+        raise ValueError("Invalid Ollama running model list")
+    for item in result["models"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ValueError("Invalid Ollama running model entry")
+        if model_name(item["name"]) == model_name(model):
+            raise ValueError("Ollama still reports the model as loaded")
+
+
 def import_model(file: UploadFile, template_model: str) -> str:
     if not file.filename or not file.filename.lower().endswith(".gguf"):
         raise ValueError("Select a single GGUF model file")

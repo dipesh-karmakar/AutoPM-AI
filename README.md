@@ -21,6 +21,16 @@ docker compose up --build
 - Backend: http://localhost:8000
 - API documentation: http://localhost:8000/docs
 
+For an existing Alembic-managed database, apply schema updates after rebuilding:
+
+```bash
+docker compose exec backend sh -c 'PYTHONPATH=/app alembic upgrade head'
+```
+
+Earlier development databases may have been created automatically without Alembic
+history. Verify their schema and establish the matching baseline before upgrading;
+do not blindly stamp an existing database.
+
 ## First development step
 
 The application currently provides:
@@ -101,7 +111,9 @@ to register models rather than copying a GGUF file directly into this directory.
 another host directory, set `OLLAMA_MODELS_DIR` in `.env`, copy any existing models
 to that directory, and recreate Ollama with
 `docker compose --profile ai up -d ollama`. Changing the path does not move models
-automatically. An older installation
+automatically. An SSD can reduce cold-start loading time; model size and available
+GPU memory also affect response speed. Ollama's default idle timeout remains
+unchanged. An older installation
 may still have a named Docker volume; preserve it until its models are copied and
 verified. To stop only the AI service, run `docker compose stop ollama`. The rest of
 the app can run without it.
@@ -110,9 +122,8 @@ Questions use local semantic search with an additional keyword match. Document
 passages and embeddings are indexed in the application database on the first
 question and reused until a document, embedding model or indexing format changes.
 The first question after a change can therefore take longer. Indexes are
-deleted with their documents. Documents exceeding 5,000 passages cannot be indexed
-and return an error. The separate **Search project knowledge** remains exact-text
-search.
+deleted with their documents. The separate **Search project knowledge** remains
+exact-text search.
 
 PDF citations show physical page numbers, including for previously uploaded PDFs.
 Other formats do not have reliable page references and are labelled accordingly.
@@ -121,3 +132,62 @@ follow-up interpretation, answers and citations can be wrong or miss relevant
 information. Draft documents are included and labelled; check the passages before
 relying on an answer. Development authentication and document handling are not
 production-ready.
+
+## Draft WBS
+
+Open a project, select **WBS**, and choose a local model in the AI model panel.
+The model selection is shared with **Documents**. Choose one primary scope document
+and optionally supporting documents.
+All extracted scope text is processed in batches; relevant supporting passages are
+retrieved for each batch. Supporting-document searches are prepared together to
+reduce repeated embedding requests. Generation can take a long time for larger documents and creates a new saved
+draft version without replacing earlier versions.
+
+While WBS generation or document chat is running, **Stop** in WBS or **Stop & unload**
+in chat cancels the request and then attempts to unload its selected model. A stopped WBS is not
+saved, and existing drafts and unsaved edits remain intact. Stopping can take
+longer during document extraction. The result reports if unloading fails or
+another tracked application request is using the model. Ollama is shared with
+other clients, which the app cannot track; unloading may affect them. Operation
+tracking requires a single backend worker/instance. Restarting the backend
+interrupts its tracked requests.
+
+Project members can edit nested WBS items, owners, effort and dependencies, then
+save the draft. Viewers can read drafts but cannot
+generate or edit them. Unsaved changes remain
+local until saved; concurrent edits require reloading rather than overwriting.
+
+Use **Import WBS** to create a separate draft from an Excel `.xlsx`, native Microsoft
+Project `.mpp`, or Microsoft Project XML file; no AI model is needed for import.
+The first visible Excel worksheet must have a header row containing **Title**,
+**Name**, or **Task Name**. To preserve nesting, include either **WBS** (dotted
+numeric codes such as `1.1.2`, formatted as text) or **Outline Level** (positive
+integers, with parents before children). Without either column, rows become
+top-level items. Optional columns include **ID** or **Task ID**, **Description** or **Notes**, **Owner**
+or **Resource Names**, **Effort (person-days)**, and **Dependencies** or
+**Predecessors**. Replace formulas in imported columns with their values before
+importing.
+
+Imports retain task hierarchy, names, notes, resource names, work in person-days,
+and predecessor descriptions when available. Project work is converted to days
+using the source project's time-unit settings. Dependencies are editable text, not
+linked schedule relationships. Displayed WBS numbers are regenerated, while
+original task IDs and WBS codes are shown beside the items for reference. Dates,
+durations, calendars, costs, actuals and
+other scheduling data are not imported. The original file is not retained; keep
+it separately and review imported details against it. Imports do not create an
+approved baseline. The backend image includes Java and the LGPL-licensed MPXJ
+library to read native Project files.
+
+The model processes scope text in batches; batches that reach the model response
+size are split and processed again. The draft may still omit work. Generated work, citations,
+person-day estimates and dependencies require human review. Citations are
+model-selected, not independently verified. Dependencies
+are suggested only between earlier-listed work packages within each batch and can
+miss other relationships;
+they are not committed schedule links. No baseline is approved or applied. Extraction
+can miss images, scanned pages and document content such as DOCX tables.
+
+Drafts retain generated work and document metadata even if a source document is
+deleted. Source passages are not stored in the draft; deleted or changed documents
+are marked unavailable. Deleting a document does not delete WBS drafts derived from it.

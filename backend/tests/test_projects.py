@@ -9,6 +9,9 @@
 import json
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -23,16 +26,20 @@ os.environ["DOCUMENT_STORAGE"] = "./test_storage"
 
 from fastapi.testclient import TestClient
 from fastapi import UploadFile
+from openpyxl import Workbook
 
 from app.config import settings
+from app import ai_operations
 from app.database import Base, SessionLocal, engine, get_db
 from app.main import app
 from app.models import Document, DocumentSemanticIndex
 from app.knowledge_service import (
-    GeneratedAnswer, Passage, answer_sources, cited_passages, document_chunks, embed_texts, find_passages,
+    GeneratedAnswer, Passage, answer_sources, cited_passages, document_chunks, embed_texts, find_passages, find_passages_many,
     generate_answer, split_long_section, standalone_question,
 )
-from app.ollama_service import embedding_model_digest, import_model, list_models
+from app.ollama_service import embedding_model_digest, import_model, list_models, unload_model
+from app.schemas import WBSGenerate, WBSSave
+from app.wbs_service import generate_wbs
 
 
 Base.metadata.drop_all(bind=engine)
@@ -351,6 +358,29 @@ def test_heading_only_results_do_not_outrank_relevant_content(monkeypatch):
     )
     passages = find_passages("What is eCall?", documents, None)
     assert passages[0].page_number == 11
+
+
+def test_batch_retrieval_matches_single_queries_and_reuses_index(monkeypatch):
+    documents = [SimpleNamespace(id="1", original_name="scope.pdf", version="1", approval_status="DRAFT")]
+    calls = []
+    loads = []
+    monkeypatch.setattr("app.knowledge_service.embedding_model_digest", lambda: "test-model@digest")
+    monkeypatch.setattr("app.knowledge_service.embed_texts",
+                        lambda texts, purpose: calls.append(list(texts)) or [[1.0, 0.0] for _ in texts])
+    monkeypatch.setattr(
+        "app.knowledge_service.cached_chunks",
+        lambda db, doc, digest: loads.append(doc.id) or [
+            {"text": "Emergency eCall requirements", "page_number": 1, "embedding": [0.8, 0.0]},
+            {"text": "Telemetry verification", "page_number": 2, "embedding": [0.8, 0.0]},
+        ],
+    )
+    questions = ["What is eCall?", "How is telemetry verified?"] * 17
+    expected = [find_passages(question, documents, None) for question in questions]
+    calls.clear()
+    loads.clear()
+    assert find_passages_many(questions, documents, None) == expected
+    assert list(map(len, calls)) == [32, 2]
+    assert loads == ["1"]
 
 
 def test_document_chunks_preserve_section_and_word_boundaries(monkeypatch):
@@ -690,4 +720,548 @@ def test_model_import_returns_the_selectable_ollama_name(monkeypatch):
     assert import_model(model, "local:one").startswith("import-example-")
     model.file.seek(0)
     assert import_model(model, "local:one").endswith(":latest")
+
+
+def test_wbs_generation_processes_scope_batches_and_uses_supporting_sources(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="scope-checksum",
+                     extracted_text="1. Build telemetry\n\n2. Verify telemetry\n\n3. Release telemetry")
+    support = Document(id="support", original_name="reference.txt", stored_name="reference.txt", version="1.0",
+                       approval_status="APPROVED", checksum="support-checksum",
+                       extracted_text="Reference: telemetry interfaces.")
+    monkeypatch.setattr("app.wbs_service.BATCH_CHARACTERS", 25)
+    monkeypatch.setattr(
+        "app.wbs_service.find_passages_many",
+        lambda queries, docs, db: [
+            [Passage("support", "reference.txt", "1.0", "APPROVED",
+                     "Reference: telemetry interfaces.", None, 0.9)]
+            for query in queries
+        ],
+    )
+    observed = []
+
+    def completion(system, content, model, max_tokens, response_format):
+        body = json.loads(content)
+        if "scope_passages" in body:
+            observed.extend(part["text"] for part in body["scope_passages"])
+            return json.dumps({"items": [{
+                "group": "Delivery", "title": f"Work {len(observed)}", "description": "Review scope.",
+                "effort_days": 2, "primary_source": body["scope_passages"][0]["id"],
+                "additional_sources": [body["supporting_passages"][0]["id"]],
+            }]})
+        assert "untrusted data" in system
+        assert len(body["work_packages"]) == 3
+        return json.dumps({"item_2": [1], "item_3": []})
+
+    monkeypatch.setattr("app.wbs_service.chat_completion", completion)
+    with SessionLocal() as db:
+        docs, sources, items = generate_wbs(scope, [support], "local:one", db)
+    assert len(observed) == 3
+    assert all(term in " ".join(observed) for term in ["Build telemetry", "Verify telemetry", "Release telemetry"])
+    assert [doc["id"] for doc in docs] == ["scope", "support"]
+    assert {source["document_id"] for source in sources} == {"scope", "support"}
+    assert len(items) == 4
+    assert items[2]["dependencies"] == ["Delivery / Work 1"]
+    assert items[1]["effort_days"] == 2
+
+
+def test_wbs_generation_rejects_unsupported_source_references(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="checksum", extracted_text="Implement telemetry.")
+    monkeypatch.setattr(
+        "app.wbs_service.chat_completion",
+        lambda *args: json.dumps({"items": [{
+            "group": "Delivery", "title": "Implement telemetry", "description": "",
+            "effort_days": None, "primary_source": "S999", "additional_sources": [],
+        }]}),
+    )
+    with SessionLocal() as db, pytest.raises(ValueError, match="invalid WBS evidence"):
+        generate_wbs(scope, [], "local:one", db)
+
+
+def test_wbs_generation_splits_saturated_passages(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="checksum",
+                     extracted_text="Build six components and verify six components.")
+    seen = []
+
+    def completion(system, content, model, max_tokens, response_format):
+        body = json.loads(content)
+        if "scope_passages" in body:
+            part = body["scope_passages"][0]
+            seen.append(part["text"])
+            count = 10 if len(seen) == 1 else 6
+            return json.dumps({"items": [
+                {"group": "Delivery", "title": f"Work {len(seen)}-{index}", "description": "",
+                 "effort_days": 1, "primary_source": part["id"], "additional_sources": []}
+                for index in range(count)
+            ]})
+        return json.dumps({key: [] for key in response_format["required"]})
+
+    monkeypatch.setattr("app.wbs_service.chat_completion", completion)
+    with SessionLocal() as db:
+        _, sources, items = generate_wbs(scope, [], "local:one", db)
+    assert len(seen) == 3
+    assert seen[1] + seen[2] == seen[0]
+    assert len(items) == 13
+    assert len(sources) == 1
+    assert all(item["source_ids"] == [sources[0]["id"]] for item in items[1:])
+
+
+def test_wbs_saturated_single_word_fails_without_recursive_calls(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="checksum", extracted_text="Engineering")
+    calls = []
+
+    def completion(system, content, model, max_tokens, response_format):
+        body = json.loads(content)
+        calls.append(body)
+        return json.dumps({"items": [
+            {"group": "Delivery", "title": f"Work {index}", "description": "",
+             "effort_days": 1, "primary_source": body["scope_passages"][0]["id"], "additional_sources": []}
+            for index in range(10)
+        ]})
+
+    monkeypatch.setattr("app.wbs_service.chat_completion", completion)
+    with SessionLocal() as db, pytest.raises(ValueError, match="too many work packages"):
+        generate_wbs(scope, [], "local:one", db)
+    assert len(calls) == 1
+
+
+def test_wbs_large_sources_items_and_citations_have_no_previous_caps(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="checksum", extracted_text="large")
+    chunks = [{"text": f"{index:04d} " + "x" * 1095, "page_number": None} for index in range(128)]
+    monkeypatch.setattr("app.wbs_service.document_chunks", lambda document: chunks)
+    monkeypatch.setattr("app.wbs_service.BATCH_CHARACTERS", 1100)
+
+    def completion(system, content, model, max_tokens, response_format):
+        body = json.loads(content)
+        if "scope_passages" in body:
+            part = body["scope_passages"][0]
+            titles = ["Shared work"] + [f"{part['id']} work {index}" for index in range(8)]
+            return json.dumps({"items": [
+                {"group": "Delivery", "title": title, "description": "", "effort_days": 1,
+                 "primary_source": part["id"], "additional_sources": []}
+                for title in titles
+            ]})
+        return json.dumps({key: [] for key in response_format["required"]})
+
+    monkeypatch.setattr("app.wbs_service.chat_completion", completion)
+    with SessionLocal() as db:
+        _, sources, items = generate_wbs(scope, [], "local:one", db)
+    assert sum(len(chunk["text"]) for chunk in chunks) > 120000
+    assert len(items) > 1000
+    assert len(sources) == 128
+    assert len(next(item for item in items if item["title"] == "Shared work")["source_ids"]) == 128
+    assert len(WBSSave(revision=1, items=items).items) > 1000
+    assert len(WBSGenerate(scope_document_id="scope", supporting_document_ids=[str(i) for i in range(10)],
+                           model="local:one").supporting_document_ids) == 10
+
+
+def test_document_chunks_support_more_than_previous_passage_limit():
+    document = Document(original_name="scope.txt", extracted_text="\n\n".join(
+        f"{index}. Work item" for index in range(5001)
+    ))
+    assert len(document_chunks(document)) == 5001
+
+
+def test_wbs_retries_invalid_sources_and_dependency_suggestions(monkeypatch):
+    scope = Document(id="scope", original_name="scope.txt", stored_name="scope.txt", version="1.0",
+                     approval_status="DRAFT", checksum="checksum", extracted_text="Build and test telemetry.")
+    attempts = []
+    dependency_attempts = []
+
+    def completion(system, content, model, max_tokens, response_format):
+        body = json.loads(content)
+        if "scope_passages" in body:
+            attempts.append(system)
+            source = "S999" if len(attempts) == 1 else body["scope_passages"][0]["id"]
+            return json.dumps({"items": [
+                {"group": "Delivery", "title": title, "description": "", "effort_days": 1,
+                 "primary_source": source, "additional_sources": []}
+                for title in ["Build telemetry", "Test telemetry"]
+            ]})
+        dependency_attempts.append(system)
+        return json.dumps({"item_2": [2] if len(dependency_attempts) == 1 else [1]})
+
+    monkeypatch.setattr("app.wbs_service.chat_completion", completion)
+    with SessionLocal() as db:
+        _, _, items = generate_wbs(scope, [], "local:one", db)
+    assert len(attempts) == 2
+    assert "previous response was invalid" in attempts[1]
+    assert len(dependency_attempts) == 2
+    assert items[-1]["dependencies"] == ["Delivery / Build telemetry"]
+
+
+def test_wbs_versions_editing_access_and_deleted_sources(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+    fake_semantic_embeddings(monkeypatch)
+    monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one", "size": 1}])
+    owner = dev_headers("wbs-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "WBS Project"}).json()["id"]
+    other_project = client.post("/api/v1/projects", headers=owner, json={"name": "Other WBS Project"}).json()["id"]
+    scope = client.post(
+        f"/api/v1/projects/{project_id}/documents", headers=owner,
+        files={"file": ("scope.txt", b"Implement telemetry and verify it.", "text/plain")},
+    ).json()["id"]
+    support = client.post(
+        f"/api/v1/projects/{project_id}/documents", headers=owner,
+        files={"file": ("support.txt", b"Telemetry verification uses an integration test.", "text/plain")},
+    ).json()["id"]
+    path = f"/api/v1/projects/{project_id}/wbs/drafts"
+    payload = {"scope_document_id": scope, "supporting_document_ids": [support], "model": "local:one"}
+
+    def completion(system, content, model, max_tokens, response_format):
+        body = json.loads(content)
+        if "scope_passages" not in body:
+            return json.dumps({"suggestions": []})
+        return json.dumps({"items": [{
+            "group": "Delivery", "title": "Implement telemetry", "description": "Implement telemetry.",
+            "effort_days": 5, "primary_source": body["scope_passages"][0]["id"],
+            "additional_sources": [body["supporting_passages"][0]["id"]],
+        }]})
+
+    monkeypatch.setattr("app.wbs_service.chat_completion", completion)
+    assert client.post(f"/api/v1/projects/{other_project}/wbs/drafts", headers=owner, json=payload).status_code == 404
+    assert client.post(path, headers=dev_headers("wbs-outsider"), json=payload).status_code == 403
+    first = client.post(path, headers=owner, json=payload)
+    assert first.status_code == 201, first.text
+    first = first.json()
+    second = client.post(path, headers=owner, json=payload)
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] != first["id"]
+    assert len(client.get(path, headers=owner).json()) == 2
+    assert len(first["sources"]) == 2
+    assert all(source["available"] and source["text"] for source in first["sources"])
+
+    viewer = dev_headers("wbs-viewer")
+    viewer_id = client.get("/api/v1/me", headers=viewer).json()["user"]["id"]
+    client.post(f"/api/v1/projects/{project_id}/memberships", headers=owner,
+                json={"user_id": viewer_id, "role": "viewer"})
+    detail_path = f"{path}/{first['id']}"
+    assert client.get(detail_path, headers=viewer).status_code == 200
+    assert client.post(path, headers=viewer, json=payload).status_code == 403
+    first["items"][1]["title"] = "Review and implement telemetry"
+    edit = {"revision": first["revision"], "items": first["items"]}
+    assert client.put(detail_path, headers=viewer, json=edit).status_code == 403
+    saved = client.put(detail_path, headers=owner, json=edit)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["items"][1]["user_edited"] is True
+    assert saved.json()["revision"] == 2
+    assert client.put(detail_path, headers=owner, json=edit).status_code == 409
+    forged = saved.json()
+    forged["items"][1]["source_ids"] = []
+    assert client.put(detail_path, headers=owner,
+                      json={"revision": forged["revision"], "items": forged["items"]}).status_code == 422
+    with monkeypatch.context() as broken_source:
+        def unreadable(document):
+            raise OSError("source is unreadable")
+
+        broken_source.setattr("app.main.document_chunks", unreadable)
+        assert client.post(path, headers=owner, json=payload).status_code == 503
+        retry_edit = saved.json()
+        retry_edit["items"][1]["title"] = "Uncommitted edit"
+        assert client.put(detail_path, headers=owner,
+                          json={"revision": retry_edit["revision"], "items": retry_edit["items"]}).status_code == 503
+    assert len(client.get(path, headers=owner).json()) == 2
+    unchanged = client.get(detail_path, headers=owner).json()
+    assert unchanged["revision"] == 2
+    assert unchanged["items"][1]["title"] == "Review and implement telemetry"
+    extra_items = [
+        {**unchanged["items"][1], "id": f"extra-{index}", "source_ids": [], "title": f"Extra {index}"}
+        for index in range(1000)
+    ]
+    large_save = client.put(detail_path, headers=owner,
+                            json={"revision": unchanged["revision"], "items": unchanged["items"] + extra_items})
+    assert large_save.status_code == 200, large_save.text
+    assert len(large_save.json()["items"]) == 1002
+    assert client.delete(f"/api/v1/projects/{project_id}/documents/{scope}", headers=owner).status_code == 204
+    after_delete = client.get(detail_path, headers=owner).json()
+    assert any(not source["available"] and source["text"] is None for source in after_delete["sources"])
+    assert after_delete["items"][1]["title"] == "Review and implement telemetry"
+
+
+def test_wbs_generation_discards_result_if_source_deleted(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+    monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one", "size": 1}])
+    owner = dev_headers("wbs-change-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Changing WBS"}).json()["id"]
+    doc = client.post(
+        f"/api/v1/projects/{project_id}/documents", headers=owner,
+        files={"file": ("scope.txt", b"Implement telemetry.", "text/plain")},
+    ).json()
+
+    def changed(scope, supporting, model, db):
+        snapshots = [{"id": scope.id, "name": scope.original_name, "version": scope.version,
+                      "approval_status": scope.approval_status, "checksum": scope.checksum}]
+        with SessionLocal() as other:
+            other.delete(other.get(Document, scope.id))
+            other.commit()
+        return snapshots, [], []
+
+    monkeypatch.setattr("app.main.generate_wbs", changed)
+    path = f"/api/v1/projects/{project_id}/wbs/drafts"
+    response = client.post(path, headers=owner,
+                           json={"scope_document_id": doc["id"], "supporting_document_ids": [], "model": "local:one"})
+    assert response.status_code == 409
+    assert client.get(path, headers=owner).json() == []
+
+
+def test_stop_interrupts_inflight_wbs_and_does_not_save(tmp_path, monkeypatch):
+    entered = threading.Event()
+    finish = threading.Event()
+
+    class BlockingOllama(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            entered.set()
+            finish.wait(10)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BlockingOllama)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+        monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one"}])
+        monkeypatch.setattr("app.knowledge_service.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
+        unloaded = []
+        monkeypatch.setattr("app.ai_operations.unload_model", unloaded.append)
+        owner = dev_headers("stop-wbs-owner")
+        project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Stop WBS"}).json()["id"]
+        document_id = client.post(
+            f"/api/v1/projects/{project_id}/documents", headers=owner,
+            files={"file": ("scope.txt", b"Build a feature.", "text/plain")},
+        ).json()["id"]
+        base = f"/api/v1/projects/{project_id}"
+        operation_id = client.post(f"{base}/ai/operations", headers=owner, json={"model": "local:one"}).json()["id"]
+        payload = {"scope_document_id": document_id, "supporting_document_ids": [], "model": "local:one",
+                   "operation_id": operation_id}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = executor.submit(client.post, f"{base}/wbs/drafts", headers=owner, json=payload)
+            assert entered.wait(10)
+            assert client.post(f"{base}/ai/operations/{operation_id}/stop", headers=owner).status_code == 202
+            response = request.result(timeout=10)
+        assert response.status_code == 409
+        assert response.json()["detail"] == "Stopped and unloaded the model."
+        assert unloaded == ["local:one"]
+        assert client.get(f"{base}/wbs/drafts", headers=owner).json() == []
+    finally:
+        finish.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_stop_before_wbs_commit_rolls_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path))
+    monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one"}])
+    monkeypatch.setattr("app.ai_operations.unload_model", lambda model: None)
+    owner = dev_headers("stop-before-commit")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Commit race"}).json()["id"]
+    doc = client.post(
+        f"/api/v1/projects/{project_id}/documents", headers=owner,
+        files={"file": ("scope.txt", b"Build a feature.", "text/plain")},
+    ).json()
+    base = f"/api/v1/projects/{project_id}"
+    operation_id = client.post(f"{base}/ai/operations", headers=owner, json={"model": "local:one"}).json()["id"]
+
+    def generate(scope, supporting, model, db):
+        return ([{"id": scope.id, "name": scope.original_name, "version": scope.version,
+                  "approval_status": scope.approval_status, "checksum": scope.checksum}], [], [])
+
+    from app.main import wbs_detail
+
+    def stop_after_flush(draft, db):
+        detail = wbs_detail(draft, db)
+        ai_operations.cancel(operation_id, project_id, "stop-before-commit")
+        return detail
+
+    monkeypatch.setattr("app.main.generate_wbs", generate)
+    monkeypatch.setattr("app.main.wbs_detail", stop_after_flush)
+    response = client.post(f"{base}/wbs/drafts", headers=owner, json={
+        "scope_document_id": doc["id"], "supporting_document_ids": [], "model": "local:one",
+        "operation_id": operation_id,
+    })
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Stopped and unloaded the model."
+    assert client.get(f"{base}/wbs/drafts", headers=owner).json() == []
+
+
+def test_stop_authorization_and_shared_model_unload(monkeypatch):
+    owner = dev_headers("stop-owner")
+    member = dev_headers("stop-member")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Stop access"}).json()["id"]
+    other_id = client.post("/api/v1/projects", headers=owner, json={"name": "Stop other"}).json()["id"]
+    member_id = client.get("/api/v1/me", headers=member).json()["user"]["id"]
+    client.post(f"/api/v1/projects/{project_id}/memberships", headers=owner,
+                json={"user_id": member_id, "role": "viewer"})
+    base = f"/api/v1/projects/{project_id}/ai/operations"
+    operation_id = client.post(base, headers=owner, json={"model": "local"}).json()["id"]
+    operation = ai_operations.begin(operation_id, project_id, "stop-owner", "local")
+    second = ai_operations.register(project_id, "stop-member", "local:latest")
+    try:
+        assert client.post(f"{base}/{operation_id}/stop", headers=member).status_code == 409
+        assert client.post(f"/api/v1/projects/{other_id}/ai/operations/{operation_id}/stop", headers=owner).status_code == 409
+        assert client.post(f"{base}/{operation_id}/stop", headers=owner).status_code == 202
+        monkeypatch.setattr("app.ai_operations.unload_model", lambda model: pytest.fail("unloaded shared model"))
+        assert "another request" in ai_operations.finish_cancelled(operation)
+    finally:
+        ai_operations.release(operation)
+        ai_operations.release(second)
+
+
+def test_stop_after_completion_and_unload_failure(monkeypatch):
+    operation = ai_operations.register("project", "owner", "model:one")
+    ai_operations.begin(operation.id, "project", "owner", "model:one")
+    try:
+        with operation.commit_guard():
+            pass
+        with pytest.raises(ai_operations.OperationError, match="already finished"):
+            ai_operations.cancel(operation.id, "project", "owner")
+    finally:
+        ai_operations.release(operation)
+    operation = ai_operations.register("project", "owner", "model:one")
+    ai_operations.begin(operation.id, "project", "owner", "model:one")
+    ai_operations.cancel(operation.id, "project", "owner")
+    def fail(model):
+        raise ValueError("still loaded")
+    monkeypatch.setattr("app.ai_operations.unload_model", fail)
+    assert "could not be unloaded" in ai_operations.finish_cancelled(operation)
+
+
+def test_stop_chat_before_request_starts(monkeypatch):
+    unloaded = []
+    monkeypatch.setattr("app.ai_operations.unload_model", unloaded.append)
+    owner = dev_headers("stop-chat-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Stop chat"}).json()["id"]
+    base = f"/api/v1/projects/{project_id}"
+    operation_id = client.post(f"{base}/ai/operations", headers=owner, json={"model": "local:one"}).json()["id"]
+    assert client.post(f"{base}/ai/operations/{operation_id}/stop", headers=owner).status_code == 202
+    response = client.post(f"{base}/knowledge/answer", headers=owner, json={
+        "question": "What is the scope?", "model": "local:one", "operation_id": operation_id,
+    })
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Stopped and unloaded the model."
+    assert unloaded == ["local:one"]
+
+
+def test_model_unload_checks_ollama_running_models(monkeypatch):
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(kwargs["json"])
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    def get(url, **kwargs):
+        return httpx.Response(200, json={"models": [{"name": "local:latest"}]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr("app.ollama_service.httpx.post", post)
+    monkeypatch.setattr("app.ollama_service.httpx.get", get)
+    with pytest.raises(ValueError, match="still reports"):
+        unload_model("local")
+    assert calls == [{"model": "local", "keep_alive": 0, "stream": False}]
+
+
+def wbs_workbook(rows):
+    workbook = Workbook()
+    sheet = workbook.active
+    for row in rows:
+        sheet.append(row)
+    content = BytesIO()
+    workbook.save(content)
+    workbook.close()
+    return content.getvalue()
+
+
+def test_wbs_excel_import_creates_editable_version_with_nested_hierarchy():
+    owner = dev_headers("wbs-import-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "WBS Import"}).json()["id"]
+    path = f"/api/v1/projects/{project_id}/wbs/drafts"
+    content = wbs_workbook([
+        ["ID", "WBS", "Task Name", "Description", "Owner", "Effort (person-days)", "Predecessors"],
+        [1, "1", "Delivery", None, None, None, None],
+        [2, "1.1", "Implementation", "Implement", "Team A", 5.5, None],
+        [3, "1.1.1", "Component", "Build", "Alice", 2, "1.1FS, 1SS"],
+    ])
+    upload = {"file": ("plan.xlsx", content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
+    assert client.post(f"{path}/import", headers=dev_headers("wbs-import-outsider"), files=upload).status_code == 403
+    response = client.post(f"{path}/import", headers=owner, files=upload)
+    assert response.status_code == 201, response.text
+    draft = response.json()
+    assert draft["import_filename"] == "plan.xlsx"
+    assert draft["documents"] == [] and draft["sources"] == []
+    root, child, leaf = draft["items"]
+    assert child["parent_id"] == root["id"] and leaf["parent_id"] == child["id"]
+    assert leaf["description"] == "Build" and leaf["owner"] == "Alice" and leaf["effort_days"] == 2
+    assert leaf["dependencies"] == ["1.1FS", "1SS"]
+    assert leaf["source_ref"] == "Task 3 / WBS 1.1.1"
+    assert client.get(f"{path}/{draft['id']}", headers=owner).json()["items"] == draft["items"]
+    leaf["title"] = "Build component"
+    saved = client.put(f"{path}/{draft['id']}", headers=owner,
+                       json={"revision": draft["revision"], "items": draft["items"]})
+    assert saved.status_code == 200 and saved.json()["items"][2]["title"] == "Build component"
+    forged = saved.json()
+    forged["items"][2]["source_ref"] = "Task 999"
+    assert client.put(f"{path}/{draft['id']}", headers=owner,
+                      json={"revision": forged["revision"], "items": forged["items"]}).status_code == 422
+    cyclic = saved.json()
+    cyclic["items"][0]["parent_id"] = cyclic["items"][2]["id"]
+    assert client.put(f"{path}/{draft['id']}", headers=owner,
+                      json={"revision": cyclic["revision"], "items": cyclic["items"]}).status_code == 422
+    second = client.post(f"{path}/import", headers=owner, files=upload)
+    assert second.status_code == 201 and second.json()["id"] != draft["id"]
+    assert len(client.get(path, headers=owner).json()) == 2
+
+
+def test_wbs_excel_import_outline_levels_and_invalid_inputs():
+    owner = dev_headers("wbs-level-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Level Import"}).json()["id"]
+    path = f"/api/v1/projects/{project_id}/wbs/drafts/import"
+    content = wbs_workbook([
+        ["Task Name", "Outline Level"], ["Phase", 1], ["Build", 2], ["Test", 3], ["Release", 1],
+    ])
+    response = client.post(path, headers=owner, files={"file": ("levels.xlsx", content)})
+    assert response.status_code == 201, response.text
+    root, child, leaf, another = response.json()["items"]
+    assert child["parent_id"] == root["id"]
+    assert leaf["parent_id"] == child["id"]
+    assert another["parent_id"] is None
+    invalid = wbs_workbook([["WBS", "Name"], ["1.1", "Orphan"]])
+    response = client.post(path, headers=owner, files={"file": ("bad.xlsx", invalid)})
+    assert response.status_code == 422 and "missing parent" in response.json()["detail"]
+    decimal = wbs_workbook([["WBS", "Name"], [1.1, "Component"]])
+    response = client.post(path, headers=owner, files={"file": ("decimal.xlsx", decimal)})
+    assert response.status_code == 422 and "format dotted WBS codes as text" in response.json()["detail"]
+    formula = wbs_workbook([["Name", "Effort"], ["Work", "=2+3"]])
+    response = client.post(path, headers=owner, files={"file": ("formula.xlsx", formula)})
+    assert response.status_code == 422 and "Replace formulas" in response.json()["detail"]
+    assert client.post(path, headers=owner, files={"file": ("bad.mpp", b"not a project")}).status_code == 422
+
+
+def test_wbs_project_xml_import_preserves_nested_tasks_and_rejects_dtd():
+    owner = dev_headers("wbs-project-xml-owner")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Project XML"}).json()["id"]
+    path = f"/api/v1/projects/{project_id}/wbs/drafts/import"
+    xml = b'''<?xml version="1.0" encoding="UTF-8"?>
+    <Project xmlns="http://schemas.microsoft.com/project"><Name>Example</Name><Tasks>
+    <Task><UID>0</UID><ID>0</ID><Name>Project</Name><OutlineLevel>0</OutlineLevel><Summary>1</Summary></Task>
+    <Task><UID>1</UID><ID>1</ID><Name>Phase</Name><OutlineLevel>1</OutlineLevel><Summary>1</Summary></Task>
+    <Task><UID>2</UID><ID>2</ID><Name>Build</Name><OutlineLevel>2</OutlineLevel><Summary>1</Summary></Task>
+    <Task><UID>3</UID><ID>3</ID><Name>Test</Name><OutlineLevel>3</OutlineLevel><Work>PT16H0M0S</Work>
+      <PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type></PredecessorLink></Task>
+    </Tasks></Project>'''
+    response = client.post(path, headers=owner, files={"file": ("project.xml", xml)})
+    assert response.status_code == 201, response.text
+    root, child, leaf = response.json()["items"]
+    assert child["parent_id"] == root["id"] and leaf["parent_id"] == child["id"]
+    assert leaf["effort_days"] == 2
+    assert leaf["dependencies"] == ["Project task 2: Build (FS)"]
+    assert leaf["source_ref"].startswith("Task 3")
+    malicious = b'<!DOCTYPE Project [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Project>&xxe;</Project>'
+    response = client.post(path, headers=owner, files={"file": ("bad.xml", malicious)})
+    assert response.status_code == 422 and "prohibited" in response.json()["detail"]
 

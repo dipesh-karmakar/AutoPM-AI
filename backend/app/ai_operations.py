@@ -1,0 +1,169 @@
+"""Track and cancel local AI requests in the current backend process."""
+
+import asyncio
+import contextvars
+import logging
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+import httpx
+
+from app.ollama_service import model_name, unload_model
+
+
+logger = logging.getLogger(__name__)
+_current_operation = contextvars.ContextVar("ai_operation", default=None)
+_registry_lock = threading.RLock()
+_operations = {}
+_unloading = set()
+
+
+class OperationCancelled(Exception):
+    pass
+
+
+class OperationError(Exception):
+    pass
+
+
+class Operation:
+    def __init__(self, project_id, subject, model):
+        self.id = str(uuid.uuid4())
+        self.project_id = project_id
+        self.subject = subject
+        self.model = model
+        self.created = time.monotonic()
+        self.lock = threading.RLock()
+        self.started = False
+        self.finished = False
+        self.cancelled = False
+        self.cancel_http = None
+
+    def check(self):
+        with self.lock:
+            if self.cancelled:
+                raise OperationCancelled()
+
+    def cancel(self):
+        with self.lock:
+            if self.finished:
+                raise OperationError("This request has already finished.")
+            self.cancelled = True
+            if self.cancel_http:
+                self.cancel_http()
+
+    @contextmanager
+    def commit_guard(self):
+        with self.lock:
+            self.check()
+            yield
+            self.finished = True
+
+
+def register(project_id, subject, model):
+    with _registry_lock:
+        now = time.monotonic()
+        expired = [key for key, op in _operations.items() if not op.started and now - op.created > 300]
+        for key in expired:
+            del _operations[key]
+        if model_name(model) in _unloading:
+            raise OperationError("The selected model is still unloading. Try again shortly.")
+        operation = Operation(project_id, subject, model)
+        _operations[operation.id] = operation
+        return operation
+
+
+def begin(operation_id, project_id, subject, model):
+    with _registry_lock:
+        operation = _operations.get(operation_id)
+        if operation is None or operation.project_id != project_id or operation.subject != subject:
+            raise OperationError("AI operation not found.")
+        if operation.model != model:
+            raise OperationError("The AI operation model does not match the request.")
+        if operation.started:
+            raise OperationError("This AI operation has already started.")
+        operation.started = True
+        return operation
+
+
+def cancel(operation_id, project_id, subject):
+    with _registry_lock:
+        operation = _operations.get(operation_id)
+        if operation is None or operation.project_id != project_id or operation.subject != subject:
+            raise OperationError("AI operation not found.")
+        operation.cancel()
+
+
+def release(operation):
+    with _registry_lock:
+        _operations.pop(operation.id, None)
+
+
+def finish_cancelled(operation):
+    with _registry_lock:
+        other_requests = any(
+            item is not operation and model_name(item.model) == model_name(operation.model)
+            for item in _operations.values()
+        )
+        _operations.pop(operation.id, None)
+        model_key = model_name(operation.model)
+        if other_requests or model_key in _unloading:
+            return "Stopped. The model remains loaded because another request is using it."
+        _unloading.add(model_key)
+    try:
+        unload_model(operation.model)
+    except (httpx.HTTPError, ValueError) as error:
+        logger.warning("Stopped AI request but could not unload model: %s", error)
+        return "Stopped, but the model could not be unloaded. Check Ollama and try again."
+    finally:
+        with _registry_lock:
+            _unloading.remove(model_key)
+    return "Stopped and unloaded the model."
+
+
+@contextmanager
+def activate(operation):
+    token = _current_operation.set(operation)
+    try:
+        operation.check()
+        yield
+    finally:
+        _current_operation.reset(token)
+
+
+def check_cancelled():
+    operation = _current_operation.get()
+    if operation is not None:
+        operation.check()
+
+
+def post(url, **kwargs):
+    operation = _current_operation.get()
+    if operation is None:
+        return httpx.post(url, **kwargs)
+
+    async def request():
+        operation.check()
+        async with httpx.AsyncClient(
+            timeout=kwargs.pop("timeout", None), trust_env=kwargs.pop("trust_env", True)
+        ) as client:
+            loop = asyncio.get_running_loop()
+            task = asyncio.create_task(client.post(url, **kwargs))
+            with operation.lock:
+                operation.check()
+                operation.cancel_http = lambda: loop.call_soon_threadsafe(task.cancel)
+            try:
+                try:
+                    response = await task
+                except asyncio.CancelledError as error:
+                    operation.check()
+                    raise error
+                operation.check()
+                return response
+            finally:
+                with operation.lock:
+                    operation.cancel_http = None
+
+    return asyncio.run(request())

@@ -17,6 +17,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai_operations import check_cancelled, post
 from app.config import settings
 from app.document_service import extract_pdf_pages
 from app.models import Document, DocumentSemanticIndex
@@ -26,7 +27,6 @@ from app.ollama_service import OLLAMA_URL, embedding_model_digest
 INDEX_VERSION = 3
 CHUNK_SIZE = 800
 EMBED_BATCH_SIZE = 32
-MAX_CHUNKS_PER_DOCUMENT = 5000
 MIN_SIMILARITY = 0.35
 STOP_WORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "do", "does",
@@ -61,8 +61,9 @@ def embed_texts(texts: list[str], purpose: str) -> list[list[float]]:
         prefix = "search_query: " if purpose == "query" else "search_document: "
     vectors = []
     for start in range(0, len(texts), EMBED_BATCH_SIZE):
+        check_cancelled()
         batch = texts[start:start + EMBED_BATCH_SIZE]
-        response = httpx.post(
+        response = post(
             f"{OLLAMA_URL}/api/embed",
             json={
                 "model": settings.ollama_embedding_model,
@@ -140,12 +141,14 @@ def split_long_section(text: str) -> list[str]:
 
 
 def document_chunks(document: Document) -> list[dict]:
+    check_cancelled()
     if os.path.splitext(document.original_name)[1].lower() == ".pdf":
         pages = extract_pdf_pages(document.stored_name)
     else:
         pages = [(None, document.extracted_text or "")]
     chunks = []
     for page_number, page_text in pages:
+        check_cancelled()
         current = []
         current_length = 0
         for section, is_heading in text_sections(page_text):
@@ -160,12 +163,11 @@ def document_chunks(document: Document) -> list[dict]:
                 is_heading = False
         if current:
             chunks.append({"text": "\n\n".join(current), "page_number": page_number})
-        if len(chunks) > MAX_CHUNKS_PER_DOCUMENT:
-            raise ValueError(f"Document exceeds the semantic indexing limit of {MAX_CHUNKS_PER_DOCUMENT} passages")
     return chunks
 
 
 def cached_chunks(db: Session, document: Document, digest: str) -> list[dict]:
+    check_cancelled()
     def valid(index):
         return (
             index is not None
@@ -205,37 +207,62 @@ def cached_chunks(db: Session, document: Document, digest: str) -> list[dict]:
 
 
 def find_passages(question: str, documents: list[Document], db: Session) -> list[Passage]:
-    if not documents:
+    return find_passages_many([question], documents, db)[0]
+
+
+def find_passages_many(questions: list[str], documents: list[Document], db: Session) -> list[list[Passage]]:
+    check_cancelled()
+    if not questions:
         return []
+    if not documents:
+        return [[] for _ in questions]
     digest = embedding_model_digest()
     indexed = [(document, cached_chunks(db, document, digest)) for document in documents]
     if not any(chunks for _, chunks in indexed):
-        return []
-    query = embed_texts([question], "query")[0]
-    candidates = []
+        return [[] for _ in questions]
+    corpus = []
     for document, chunks in indexed:
-        for chunk in chunks:
-            vector = chunk["embedding"]
-            if len(vector) != len(query):
-                raise ValueError("Embedding dimensions do not match the document index")
-            score = sum(left * right for left, right in zip(query, vector))
-            passage = Passage(
-                document_id=document.id,
-                document_name=document.original_name,
-                version=document.version,
-                approval_status=document.approval_status,
-                text=chunk["text"],
-                page_number=chunk["page_number"],
-                score=score,
-            )
-            terms = Counter(re.findall(r"[a-z0-9]+", chunk["text"].lower()))
-            candidates.append((passage, terms))
+        check_cancelled()
+        corpus.extend(
+            (document, chunk, Counter(re.findall(r"[a-z0-9]+", chunk["text"].lower())))
+            for chunk in chunks
+        )
+    average_length = sum(sum(terms.values()) for _, _, terms in corpus) / len(corpus) or 1
+    results = []
+    for start in range(0, len(questions), EMBED_BATCH_SIZE):
+        check_cancelled()
+        batch = questions[start:start + EMBED_BATCH_SIZE]
+        queries = embed_texts(batch, "query")
+        for question, query in zip(batch, queries, strict=True):
+            check_cancelled()
+            results.append(rank_passages(question, corpus, query, average_length))
+    return results
+
+
+def rank_passages(
+    question: str, corpus: list[tuple[Document, dict, Counter]], query: list[float], average_length: float
+) -> list[Passage]:
+    candidates = []
+    for document, chunk, terms in corpus:
+        vector = chunk["embedding"]
+        if len(vector) != len(query):
+            raise ValueError("Embedding dimensions do not match the document index")
+        score = sum(left * right for left, right in zip(query, vector))
+        passage = Passage(
+            document_id=document.id,
+            document_name=document.original_name,
+            version=document.version,
+            approval_status=document.approval_status,
+            text=chunk["text"],
+            page_number=chunk["page_number"],
+            score=score,
+        )
+        candidates.append((passage, terms))
 
     query_terms = {
         word for word in re.findall(r"[a-z0-9]+", question.lower())
         if len(word) >= 2 and word not in STOP_WORDS
     }
-    average_length = sum(sum(terms.values()) for _, terms in candidates) / len(candidates) or 1
     frequencies = {word: sum(word in terms for _, terms in candidates) for word in query_terms}
 
     def lexical_score(terms):
@@ -302,7 +329,7 @@ def chat_completion(
     }
     if response_format is not None:
         payload["format"] = response_format
-    response = httpx.post(
+    response = post(
         f"{OLLAMA_URL}/api/chat",
         json=payload,
         timeout=httpx.Timeout(600, connect=10),

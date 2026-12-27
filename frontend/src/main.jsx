@@ -10,6 +10,9 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import WbsTab from "./WbsTab";
+import ModelPanel from "./ModelPanel";
+import useAiOperation from "./useAiOperation";
 import "./styles.css";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -18,13 +21,14 @@ async function api(path, options = {}) {
   const response = await fetch(`${API_URL}${path}`, {
     ...options,
     headers: {
-      "Content-Type": "application/json",
+      ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       "X-Dev-User": "demo-project-manager",
       ...options.headers,
     },
   });
   if (!response.ok) {
-    throw new Error((await response.json()).detail || "Request failed");
+    const detail = (await response.json()).detail;
+    throw new Error(Array.isArray(detail) ? detail.map((item) => item.msg).join("; ") : detail || "Request failed");
   }
   return response.status === 204 ? null : response.json();
 }
@@ -101,7 +105,8 @@ function ProjectsPage({ projects, loading, openProject }) {
   );
 }
 
-function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, documentPanels }) {
+function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, documentPanels, models, model, setModel, modelsLoading, modelError, setModelError, loadModels }) {
+  const aiOperation = useAiOperation(api, projectId);
   const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState([]);
   const [asking, setAsking] = useState(false);
@@ -109,37 +114,6 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
   const conversationRef = useRef(null);
   const previousDocuments = useRef(documentKey);
   const answerRequest = useRef(0);
-  const [models, setModels] = useState([]);
-  const [model, setModel] = useState("");
-  const [modelsLoading, setModelsLoading] = useState(true);
-  const [modelError, setModelError] = useState("");
-  const [modelFile, setModelFile] = useState(null);
-  const [templateModel, setTemplateModel] = useState("");
-  const [importing, setImporting] = useState(false);
-  const [importMessage, setImportMessage] = useState("");
-
-  async function loadModels(preferred = "") {
-    setModelsLoading(true);
-    setModelError("");
-    try {
-      const data = await api(`/api/v1/projects/${projectId}/models`);
-      setModels(data.models);
-      setModel((current) => {
-        const names = data.models.map((item) => item.name);
-        return [preferred, current, data.default, names[0]].find((name) => names.includes(name)) || "";
-      });
-    } catch (err) {
-      setModels([]);
-      setModel("");
-      setModelError(err.message);
-    } finally {
-      setModelsLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    loadModels();
-  }, [projectId]);
 
   useEffect(() => {
     const conversation = conversationRef.current;
@@ -152,7 +126,6 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     answerRequest.current += 1;
     const pending = messages.find((message) => message.status === "pending");
     setMessages([]);
-    setAsking(false);
     if (pending) {
       setQuestion((current) => current || pending.question);
       setError("Documents changed while answering. Please resend your question.");
@@ -160,46 +133,6 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
       setError("Documents changed. The previous chat was cleared.");
     }
   }, [documentKey]);
-
-  async function importModel(event) {
-    event.preventDefault();
-    setModelError("");
-    setImportMessage("");
-    if (!modelFile || !modelFile.name.toLowerCase().endsWith(".gguf")) {
-      setModelError("Choose a GGUF model file to import.");
-      return;
-    }
-    if (modelFile.size > 12 * 1024 * 1024 * 1024) {
-      setModelError("Model files must be 12 GiB or smaller.");
-      return;
-    }
-    if (!templateModel) {
-      setModelError("Choose a chat template from the same model family.");
-      return;
-    }
-    setImporting(true);
-    const formData = new FormData();
-    formData.append("file", modelFile);
-    formData.append("template_model", templateModel);
-    try {
-      const response = await fetch(`${API_URL}/api/v1/projects/${projectId}/models/import`, {
-        method: "POST",
-        headers: { "X-Dev-User": "demo-project-manager" },
-        body: formData,
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "Model import failed");
-      setModelFile(null);
-      setTemplateModel("");
-      event.target.reset();
-      await loadModels(data.name);
-      setImportMessage(`Imported ${data.name}.`);
-    } catch (err) {
-      setModelError(err.message);
-    } finally {
-      setImporting(false);
-    }
-  }
 
   async function askQuestion(event) {
     event.preventDefault();
@@ -218,9 +151,8 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
       .map((message) => ({ question: message.question, answer: Array.from(message.answer).slice(0, 1500).join("") }));
     const requestId = ++answerRequest.current;
     try {
-      const answer = await api(`/api/v1/projects/${projectId}/knowledge/answer`, {
-        method: "POST",
-        body: JSON.stringify({ question: text, model, history }),
+      const answer = await aiOperation.run(`/api/v1/projects/${projectId}/knowledge/answer`, {
+        question: text, model, history,
       });
       if (requestId === answerRequest.current) {
         setMessages((current) => current.map((message, index) => (
@@ -230,11 +162,13 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     } catch (err) {
       if (requestId === answerRequest.current) {
         setMessages((current) => current.map((message, index) => (
-          index === current.length - 1 ? { ...message, error: err.message, status: "error" } : message
+          index === current.length - 1 ? {
+            ...message, error: err.message, status: err.message.startsWith("Stopped") ? "stopped" : "error",
+          } : message
         )));
       }
     } finally {
-      if (requestId === answerRequest.current) setAsking(false);
+      setAsking(false);
     }
   }
 
@@ -242,42 +176,9 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     <section className="document-layout">
     <div className="document-sidebar">
     {uploadPanel}
-    <section className="panel model-panel">
-      <div className="panel-heading">
-        <h2>AI model</h2>
-        <span className="status">{models.length ? `${models.length} MODELS` : "LOCAL AI"}</span>
-      </div>
-      <div className="model-settings">
-        <label>
-          AI model
-          <select value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsLoading || !models.length || asking}>
-            {!models.length && <option value="">{modelsLoading ? "Loading models..." : "No local models available"}</option>}
-            {models.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
-          </select>
-        </label>
-        <button className="secondary" type="button" onClick={() => loadModels()} disabled={modelsLoading}>Refresh models</button>
-      </div>
-      {modelError && <p className="alert" role="alert">{modelError}</p>}
-      {importMessage && <p className="hint" role="status">{importMessage}</p>}
-      {canImport && (
-        <details className="model-import">
-          <summary>Import a local GGUF model</summary>
-          <p className="hint">Choose a compatible single-file GGUF model, up to 12 GiB, and an installed chat template from the same model family. The file is copied into local Ollama storage; large imports can take several minutes.</p>
-          <form onSubmit={importModel}>
-            <div className="import-fields">
-              <label>Model file<input type="file" accept=".gguf" onChange={(event) => setModelFile(event.target.files[0] || null)} /></label>
-              <label>Chat template (same model family)
-                <select value={templateModel} onChange={(event) => setTemplateModel(event.target.value)} required>
-                  <option value="">Select a template model</option>
-                  {models.map((item) => <option value={item.name} key={item.name}>{item.name}</option>)}
-                </select>
-              </label>
-            </div>
-            <button className="secondary" type="submit" disabled={importing}>{importing ? "Importing..." : "Import model"}</button>
-          </form>
-        </details>
-      )}
-    </section>
+    <ModelPanel apiUrl={API_URL} projectId={projectId} canImport={canImport} models={models} model={model}
+      setModel={setModel} modelsLoading={modelsLoading} modelError={modelError} setModelError={setModelError}
+      loadModels={loadModels} disabled={asking} />
     </div>
     <div className="document-content">
     {documentPanels}
@@ -310,6 +211,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
                 <span className="chat-label">AI assistant</span>
                 {message.status === "pending" && <p className="chat-pending">Searching documents and preparing an answer. Loading a large model or indexing may take several minutes...</p>}
                 {message.status === "error" && <p className="alert" role="alert">{message.error}</p>}
+                {message.status === "stopped" && <p className="hint" role="status">{message.error}</p>}
                 {message.status === "complete" && (
                   <>
                     {message.citation_status === "no_matches" && <h3>No matching passages</h3>}
@@ -368,7 +270,12 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
             rows={2}
             placeholder="Ask a question about your project documents..."
           />
-          <button className="primary" type="submit" disabled={asking || !model || modelsLoading}>{asking ? "Preparing..." : "Send"}</button>
+          {asking ? (
+            <button className="secondary" type="button" disabled={!aiOperation.canStop}
+              onClick={async () => { const message = await aiOperation.stop(); if (message) setError(message); }}>
+              {aiOperation.stopping ? "Stopping..." : "Stop & unload"}
+            </button>
+          ) : <button className="primary" type="submit" disabled={!model || modelsLoading}>Send</button>}
         </div>
         {error && <p className="alert" role="alert">{error}</p>}
         <p className="chat-footnote">The last 3 exchanges are used for follow-up questions while this chat is open. Enter to send; Shift+Enter for a new line.</p>
@@ -379,7 +286,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
   );
 }
 
-function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId }) {
+function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, models, model, setModel, modelsLoading, modelError, setModelError, loadModels }) {
   const uploadPanel = (
       <form className="panel upload-panel" onSubmit={uploadDocument}>
         <h2>Upload document</h2>
@@ -460,16 +367,52 @@ function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, upl
       canImport={canImport}
       uploadPanel={uploadPanel}
       documentPanels={documentPanels}
+      models={models}
+      model={model}
+      setModel={setModel}
+      modelsLoading={modelsLoading}
+      modelError={modelError}
+      setModelError={setModelError}
+      loadModels={loadModels}
     />
   );
 }
 
-function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId }) {
+function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, setWbsDirty }) {
   const tabs = ["Overview", "Documents", "WBS", "Risks", "Schedule", "Reports"];
   const [documentsOpenedFor, setDocumentsOpenedFor] = useState(null);
+  const [wbsOpenedFor, setWbsOpenedFor] = useState(null);
+  const [models, setModels] = useState([]);
+  const [model, setModel] = useState("");
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelError, setModelError] = useState("");
+
+  async function loadModels(preferred = "") {
+    setModelsLoading(true);
+    setModelError("");
+    try {
+      const data = await api(`/api/v1/projects/${project.id}/models`);
+      setModels(data.models);
+      setModel((current) => {
+        const names = data.models.map((item) => item.name);
+        return [preferred, current, data.default, names[0]].find((name) => names.includes(name)) || "";
+      });
+    } catch (err) {
+      setModels([]);
+      setModel("");
+      setModelError(err.message);
+    } finally {
+      setModelsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadModels();
+  }, [project.id]);
 
   useEffect(() => {
     if (tab === "Documents") setDocumentsOpenedFor(project.id);
+    if (tab === "WBS") setWbsOpenedFor(project.id);
   }, [project.id, tab]);
 
   return (
@@ -505,10 +448,36 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
             canImport={canImport}
             deleteDocument={deleteDocument}
             deletingDocumentId={deletingDocumentId}
+            models={models}
+            model={model}
+            setModel={setModel}
+            modelsLoading={modelsLoading}
+            modelError={modelError}
+            setModelError={setModelError}
+            loadModels={loadModels}
           />
         </div>
       )}
-      {tab !== "Documents" && (
+      {(tab === "WBS" || wbsOpenedFor === project.id) && (
+        <div hidden={tab !== "WBS"}>
+          <WbsTab
+            key={project.id}
+            api={api}
+            projectId={project.id}
+            documents={documents}
+            canEdit={canDelete}
+            model={model}
+            modelsLoading={modelsLoading}
+            renderModelPanel={(disabled) => (
+              <ModelPanel apiUrl={API_URL} projectId={project.id} canImport={canImport} models={models} model={model}
+                setModel={setModel} modelsLoading={modelsLoading} modelError={modelError} setModelError={setModelError}
+                loadModels={loadModels} disabled={disabled} />
+            )}
+            setWorkspaceDirty={setWbsDirty}
+          />
+        </div>
+      )}
+      {tab !== "Documents" && tab !== "WBS" && (
         <section className="panel workspace-placeholder">
           <h2>{tab}</h2>
           <p>This project module will be added in the next implementation phase.</p>
@@ -537,6 +506,7 @@ function App() {
   const [customer, setCustomer] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [wbsDirty, setWbsDirty] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -680,6 +650,8 @@ function App() {
   }
 
   function navigate(page) {
+    if (activePage === "Project" && wbsDirty && !window.confirm("Discard unsaved WBS changes?")) return;
+    setWbsDirty(false);
     setActivePage(page);
   }
 
@@ -717,6 +689,7 @@ function App() {
         )}
         {activePage === "Project" && selectedProject && (
           <ProjectWorkspace
+            key={selectedProject.id}
             project={selectedProject}
             tab={projectTab}
             setTab={setProjectTab}
@@ -736,6 +709,7 @@ function App() {
             canImport={me?.projects?.find((project) => project.id === selectedProject.id)?.role === "admin"}
             deleteDocument={deleteDocument}
             deletingDocumentId={deletingDocumentId}
+            setWbsDirty={setWbsDirty}
           />
         )}
         {activePage === "AI Assistant" && (

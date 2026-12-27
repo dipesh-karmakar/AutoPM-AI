@@ -6,27 +6,35 @@
 # @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
 # @license   GPL3
 
+import hashlib
 import logging
 import os
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pypdf.errors import PdfReadError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.access import ensure_user, require_project_role
+from app.ai_operations import (
+    OperationCancelled, OperationError, activate, begin, cancel, finish_cancelled, register, release,
+)
 from app.auth import Identity, get_identity
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
-from app.knowledge_service import answer_sources, find_passages, generate_answer, standalone_question
-from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, User
+from app.knowledge_service import answer_sources, document_chunks, find_passages, generate_answer, standalone_question
+from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, User, WBSDraft
 from app.ollama_service import import_model, list_models
+from app.wbs_import_service import import_wbs
+from app.wbs_service import generate_wbs
 from app.schemas import (
     AuditOut,
+    AIOperationCreate,
     MembershipCreate,
     MembershipOut,
     OrganizationCreate,
@@ -37,6 +45,10 @@ from app.schemas import (
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
+    WBSDraftOut,
+    WBSDraftSummary,
+    WBSGenerate,
+    WBSSave,
 )
 
 
@@ -96,6 +108,45 @@ def audit(
         )
     )
     db.commit()
+
+
+def start_ai_operation(operation_id, project_id, identity, model):
+    try:
+        if operation_id is None:
+            operation_id = register(project_id, identity.subject, model).id
+        return begin(operation_id, project_id, identity.subject, model)
+    except OperationError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/v1/projects/{project_id}/ai/operations", status_code=201)
+def create_ai_operation(
+    project_id: str,
+    payload: AIOperationCreate,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    try:
+        operation = register(project_id, identity.subject, payload.model)
+    except OperationError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"id": operation.id}
+
+
+@app.post("/api/v1/projects/{project_id}/ai/operations/{operation_id}/stop", status_code=202)
+def stop_ai_operation(
+    project_id: str,
+    operation_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    try:
+        cancel(operation_id, project_id, identity.subject)
+    except OperationError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"status": "stopping"}
 
 
 @app.post("/api/v1/organizations", response_model=OrganizationOut)
@@ -438,6 +489,22 @@ def answer_project_question(
     user, _ = require_project_role(
         project_id, {"viewer", "member", "manager", "admin"}, db, identity
     )
+    operation = start_ai_operation(
+        payload.operation_id, project_id, identity, payload.model or settings.ollama_model
+    )
+    try:
+        with activate(operation) if payload.operation_id else nullcontext():
+            return answer_project_question_with_operation(project_id, payload, request, db, identity, user, operation)
+    except OperationCancelled as error:
+        db.rollback()
+        detail = finish_cancelled(operation)
+        audit(db, identity, request, "knowledge.answer", project_id, "cancelled", user.organization_id, project_id)
+        raise HTTPException(status_code=409, detail=detail) from error
+    finally:
+        release(operation)
+
+
+def answer_project_question_with_operation(project_id, payload, request, db, identity, user, operation):
     documents = (
         db.query(Document)
         .filter(Document.project_id == project_id, Document.status == "READY")
@@ -456,10 +523,12 @@ def answer_project_question(
             result = generate_answer(search_question, passages, payload.model)
             answer, sources, citation_status = answer_sources(result, passages)
     except (OSError, PdfReadError) as error:
+        operation.check()
         logger.warning("Could not read a project document for semantic indexing: %s", type(error).__name__)
         audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
         raise HTTPException(status_code=503, detail="Could not read a project document for semantic indexing.") from error
     except httpx.TimeoutException as error:
+        operation.check()
         logger.warning("Local AI request timed out: %s", type(error).__name__)
         audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
         raise HTTPException(
@@ -467,6 +536,7 @@ def answer_project_question(
             detail="Local AI timed out. Large models or first-time indexing can take longer; try a smaller model.",
         ) from error
     except (httpx.HTTPError, ValueError) as error:
+        operation.check()
         logger.warning("Local AI request failed: %s", error)
         audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
         raise HTTPException(
@@ -475,8 +545,246 @@ def answer_project_question(
                    f"'{settings.ollama_embedding_model}'. {error if isinstance(error, ValueError) else ''}".strip(),
         ) from error
 
-    audit(db, identity, request, "knowledge.answer", project_id, "success", user.organization_id, project_id)
+    with operation.commit_guard():
+        audit(db, identity, request, "knowledge.answer", project_id, "success", user.organization_id, project_id)
     return {"answer": answer, "sources": sources, "citation_status": citation_status}
+
+
+def wbs_summary(draft: WBSDraft) -> dict:
+    return {
+        "id": draft.id, "project_id": draft.project_id, "model": draft.model,
+        "import_filename": draft.import_filename,
+        "revision": draft.revision, "created_at": draft.created_at, "updated_at": draft.updated_at,
+        "item_count": len(draft.items),
+        "scope_name": draft.import_filename if draft.import_filename is not None else draft.documents[0]["name"],
+    }
+
+
+def wbs_detail(draft: WBSDraft, db: Session) -> dict:
+    ids = [snapshot["id"] for snapshot in draft.documents]
+    documents = {
+        doc.id: doc for doc in db.query(Document).filter(
+            Document.project_id == draft.project_id, Document.id.in_(ids)
+        ).all()
+    }
+    snapshots = []
+    for index, snapshot in enumerate(draft.documents):
+        doc = documents.get(snapshot["id"])
+        snapshots.append({
+            **snapshot, "role": "scope" if index == 0 else "supporting",
+            "available": doc is not None and doc.checksum == snapshot["checksum"],
+        })
+    chunks = {}
+    source_results = []
+    for source in draft.sources:
+        doc = documents.get(source["document_id"])
+        available = doc is not None and doc.checksum == source["checksum"]
+        text = None
+        if available:
+            if doc.id not in chunks:
+                try:
+                    chunks[doc.id] = document_chunks(doc)
+                except (OSError, PdfReadError, ValueError) as error:
+                    logger.warning("Cannot read WBS source document %s: %s", doc.id, type(error).__name__)
+                    raise HTTPException(status_code=503, detail="A WBS source document could not be read.") from error
+            index = source["chunk_index"]
+            if index < len(chunks[doc.id]) and chunks[doc.id][index]["page_number"] == source["page_number"]:
+                candidate = chunks[doc.id][index]["text"]
+                if hashlib.sha256(candidate.encode("utf-8")).hexdigest() == source["text_checksum"]:
+                    text = candidate
+                else:
+                    available = False
+            else:
+                available = False
+        source_results.append({**source, "available": available, "text": text})
+    return {**wbs_summary(draft), "documents": snapshots, "sources": source_results, "items": draft.items}
+
+
+def get_wbs_draft(db: Session, project_id: str, draft_id: str, lock: bool = False) -> WBSDraft:
+    query = select(WBSDraft).where(WBSDraft.id == draft_id, WBSDraft.project_id == project_id)
+    if lock:
+        query = query.with_for_update()
+    draft = db.execute(query).scalar_one_or_none()
+    if draft is None:
+        raise HTTPException(status_code=404, detail="WBS draft not found")
+    return draft
+
+
+@app.get("/api/v1/projects/{project_id}/wbs/drafts", response_model=list[WBSDraftSummary])
+def list_wbs_drafts(
+    project_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    drafts = db.query(WBSDraft).filter(WBSDraft.project_id == project_id).order_by(
+        WBSDraft.created_at.desc(), WBSDraft.id.desc()
+    ).all()
+    return [wbs_summary(draft) for draft in drafts]
+
+
+@app.get("/api/v1/projects/{project_id}/wbs/drafts/{draft_id}", response_model=WBSDraftOut)
+def read_wbs_draft(
+    project_id: str,
+    draft_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    return wbs_detail(get_wbs_draft(db, project_id, draft_id), db)
+
+
+@app.post("/api/v1/projects/{project_id}/wbs/drafts", response_model=WBSDraftOut, status_code=201)
+def create_wbs_draft(
+    project_id: str,
+    payload: WBSGenerate,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    operation = start_ai_operation(payload.operation_id, project_id, identity, payload.model)
+    try:
+        with activate(operation) if payload.operation_id else nullcontext():
+            return create_wbs_draft_with_operation(project_id, payload, request, db, identity, user, operation)
+    except OperationCancelled as error:
+        db.rollback()
+        detail = finish_cancelled(operation)
+        audit(db, identity, request, "wbs.generate", project_id, "cancelled", user.organization_id, project_id)
+        raise HTTPException(status_code=409, detail=detail) from error
+    finally:
+        release(operation)
+
+
+def create_wbs_draft_with_operation(project_id, payload, request, db, identity, user, operation):
+    document_ids = [payload.scope_document_id, *payload.supporting_document_ids]
+    selected = {
+        doc.id: doc for doc in db.query(Document).filter(
+            Document.project_id == project_id, Document.status == "READY", Document.id.in_(document_ids)
+        ).all()
+    }
+    if len(selected) != len(document_ids):
+        raise HTTPException(status_code=404, detail="A selected project document is unavailable")
+    try:
+        if payload.model not in [item["name"] for item in list_models()]:
+            raise HTTPException(status_code=400, detail="Choose a locally installed model")
+        snapshots, sources, items = generate_wbs(
+            selected[payload.scope_document_id],
+            [selected[doc_id] for doc_id in payload.supporting_document_ids],
+            payload.model,
+            db,
+        )
+    except (OSError, PdfReadError) as error:
+        operation.check()
+        logger.warning("Cannot read a WBS source document: %s", type(error).__name__)
+        audit(db, identity, request, "wbs.generate", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=503, detail="A selected document could not be read.") from error
+    except httpx.TimeoutException as error:
+        operation.check()
+        logger.warning("WBS generation timed out: %s", type(error).__name__)
+        audit(db, identity, request, "wbs.generate", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=503, detail="WBS generation timed out. Try a smaller model.") from error
+    except (httpx.HTTPError, ValueError) as error:
+        operation.check()
+        logger.warning("WBS generation failed: %s", error)
+        audit(db, identity, request, "wbs.generate", project_id, "failed", user.organization_id, project_id)
+        detail = str(error) if isinstance(error, ValueError) else "Local AI is unavailable. Check Ollama."
+        raise HTTPException(status_code=503, detail=detail) from error
+
+    db.expire_all()
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    locked = {
+        doc.id: doc for doc in db.execute(
+            select(Document).where(
+                Document.project_id == project_id, Document.id.in_(document_ids)
+            ).with_for_update()
+        ).scalars()
+    }
+    if any(
+        snapshot["id"] not in locked
+        or locked[snapshot["id"]].checksum != snapshot["checksum"]
+        or locked[snapshot["id"]].status != "READY"
+        for snapshot in snapshots
+    ):
+        audit(db, identity, request, "wbs.generate", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=409, detail="Source documents changed during generation; please retry.")
+    draft = WBSDraft(
+        project_id=project_id, model=payload.model, documents=snapshots,
+        sources=sources, items=items, revision=1,
+    )
+    db.add(draft)
+    db.flush()
+    detail = WBSDraftOut.model_validate(wbs_detail(draft, db))
+    with operation.commit_guard():
+        audit(db, identity, request, "wbs.generate", draft.id, "success", user.organization_id, project_id)
+    return detail
+
+
+@app.post("/api/v1/projects/{project_id}/wbs/drafts/import", response_model=WBSDraftOut, status_code=201)
+def import_wbs_draft(
+    project_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    filename = os.path.basename((file.filename or "").replace("\\", "/"))
+    if not filename or len(filename) > 255:
+        raise HTTPException(status_code=422, detail="Choose a file with a name of at most 255 characters.")
+    try:
+        items = import_wbs(file.file, filename)
+    except ValueError as error:
+        audit(db, identity, request, "wbs.import", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        file.file.close()
+    db.expire_all()
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    draft = WBSDraft(
+        project_id=project_id, model="", import_filename=filename, documents=[], sources=[],
+        items=items, revision=1,
+    )
+    db.add(draft)
+    db.flush()
+    detail = WBSDraftOut.model_validate(wbs_detail(draft, db))
+    audit(db, identity, request, "wbs.import", draft.id, "success", user.organization_id, project_id)
+    return detail
+
+
+@app.put("/api/v1/projects/{project_id}/wbs/drafts/{draft_id}", response_model=WBSDraftOut)
+def update_wbs_draft(
+    project_id: str,
+    draft_id: str,
+    payload: WBSSave,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    draft = get_wbs_draft(db, project_id, draft_id, lock=True)
+    if draft.revision != payload.revision:
+        raise HTTPException(status_code=409, detail="This draft changed elsewhere. Reload it before saving.")
+    original = {item["id"]: item for item in draft.items}
+    updated = []
+    for item in payload.items:
+        data = item.model_dump()
+        previous = original.get(item.id)
+        if data["source_ids"] != (previous["source_ids"] if previous else []):
+            raise HTTPException(status_code=422, detail="Original source references cannot be changed")
+        if data["source_ref"] != (previous.get("source_ref") if previous else None):
+            raise HTTPException(status_code=422, detail="Original import references cannot be changed")
+        editable = ("parent_id", "title", "description", "owner", "effort_days", "dependencies")
+        data["user_edited"] = previous is None or previous["user_edited"] or any(
+            data[field] != previous[field] for field in editable
+        )
+        updated.append(data)
+    draft.items = updated
+    draft.revision += 1
+    db.flush()
+    detail = WBSDraftOut.model_validate(wbs_detail(draft, db))
+    audit(db, identity, request, "wbs.update", draft.id, "success", user.organization_id, project_id)
+    return detail
 
 
 @app.get("/api/v1/projects/{project_id}/models")
