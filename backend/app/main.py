@@ -6,10 +6,12 @@
 # @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
 # @license   GPL3
 
+import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -17,13 +19,15 @@ from app.access import ensure_user, require_project_role
 from app.auth import Identity, get_identity
 from app.config import settings
 from app.database import Base, engine, get_db
-from app.models import AuditEvent, Membership, Organization, Project, User
+from app.document_service import delete_document_file, extract_document_text, save_document
+from app.models import AuditEvent, Document, Membership, Organization, Project, User
 from app.schemas import (
     AuditOut,
     MembershipCreate,
     MembershipOut,
     OrganizationCreate,
     OrganizationOut,
+    DocumentOut,
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
@@ -37,6 +41,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="AutoPM AI", version="0.1.0", lifespan=lifespan)
+logger = logging.getLogger(__name__)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],
@@ -245,4 +250,171 @@ def project_audit(
         .limit(200)
         .all()
     )
+
+
+@app.post("/api/v1/projects/{project_id}/documents", response_model=DocumentOut)
+def upload_document(
+    project_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    organization, _ = ensure_user(db, identity)
+    require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    stored_name, mime_type, size_bytes, checksum = save_document(file)
+    document = Document(
+        organization_id=organization.id,
+        project_id=project_id,
+        original_name=os.path.basename(file.filename or "document"),
+        stored_name=stored_name,
+        mime_type=mime_type,
+        size_bytes=size_bytes,
+        checksum=checksum,
+        status="EXTRACTING",
+    )
+    db.add(document)
+    db.commit()
+    db.refresh(document)
+
+    try:
+        document.extracted_text = extract_document_text(stored_name, document.original_name)
+        document.status = "READY"
+    except Exception as error:
+        document.status = "EXTRACTION_FAILED"
+        document.extracted_text = None
+        db.commit()
+        audit(
+            db,
+            identity,
+            request,
+            "document.upload",
+            document.id,
+            "failed",
+            organization.id,
+            project_id,
+            str(error),
+        )
+        raise HTTPException(status_code=422, detail="Document text could not be extracted")
+
+    db.commit()
+    audit(
+        db,
+        identity,
+        request,
+        "document.upload",
+        document.id,
+        "success",
+        organization.id,
+        project_id,
+        document.original_name,
+    )
+    db.refresh(document)
+    return document
+
+
+@app.get("/api/v1/projects/{project_id}/documents", response_model=list[DocumentOut])
+def list_documents(
+    project_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(
+        project_id,
+        {"viewer", "member", "manager", "admin"},
+        db,
+        identity,
+    )
+    return (
+        db.query(Document)
+        .filter(Document.project_id == project_id)
+        .order_by(Document.created_at.desc())
+        .all()
+    )
+
+
+@app.delete("/api/v1/projects/{project_id}/documents/{document_id}", status_code=204)
+def delete_document(
+    project_id: str,
+    document_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    document = (
+        db.query(Document)
+        .filter(Document.id == document_id, Document.project_id == project_id)
+        .first()
+    )
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    try:
+        delete_document_file(document.stored_name)
+    except OSError as error:
+        logger.exception("Could not delete document file %s", document.id)
+        raise HTTPException(status_code=500, detail="Could not delete the document file") from error
+
+    db.add(
+        AuditEvent(
+            organization_id=document.organization_id,
+            project_id=project_id,
+            actor_subject=identity.subject,
+            action="document.delete",
+            target=document.id,
+            outcome="success",
+            request_id=request.state.request_id,
+            details=document.original_name,
+        )
+    )
+    db.delete(document)
+    db.commit()
+
+
+@app.get("/api/v1/projects/{project_id}/documents/search")
+def search_documents(
+    project_id: str,
+    q: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(
+        project_id,
+        {"viewer", "member", "manager", "admin"},
+        db,
+        identity,
+    )
+    search_text = q.strip()
+    if len(search_text) < 2:
+        raise HTTPException(status_code=400, detail="Search text must have at least 2 characters")
+
+    documents = (
+        db.query(Document)
+        .filter(Document.project_id == project_id, Document.status == "READY")
+        .all()
+    )
+    results = []
+    search_lower = search_text.lower()
+    for document in documents:
+        text = document.extracted_text or ""
+        text_lower = text.lower()
+        position = text_lower.find(search_lower)
+        if position >= 0:
+            start = max(0, position - 100)
+            end = min(len(text), position + len(search_text) + 200)
+            results.append(
+                {
+                    "document_id": document.id,
+                    "document_name": document.original_name,
+                    "version": document.version,
+                    "approval_status": document.approval_status,
+                    "snippet": text[start:end],
+                }
+            )
+    return {"query": search_text, "results": results}
 

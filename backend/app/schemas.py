@@ -81,3 +81,17 @@ class AuditOut(BaseModel):
     details: str | None
     created_at: datetime
     model_config = {"from_attributes": True}
+
+
+class DocumentOut(BaseModel):
+    id: str
+    project_id: str
+    original_name: str
+    mime_type: str
+    size_bytes: int
+    checksum: str
+    version: str
+    approval_status: str
+    status: str
+    created_at: datetime
+    model_config = {"from_attributes": True}

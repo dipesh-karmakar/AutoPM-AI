@@ -31,3 +31,10 @@ The application currently provides:
 - Project membership roles
 - Project-level access checks
 - Audit event recording
+
+## Documents
+
+Open a project and select **Documents** to upload or search its files. Project members,
+managers, and administrators can delete a document using its **Delete** button.
+After confirmation, the stored file, metadata, and extracted search text are removed.
+This does not remove copies from backups.

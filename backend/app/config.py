@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     oidc_audience: str = ""
     oidc_jwks_url: str = ""
     cors_origins: str = "http://localhost:5173"
+    document_storage: str = "/app/storage/documents"
+    max_document_size_mb: int = 20
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
