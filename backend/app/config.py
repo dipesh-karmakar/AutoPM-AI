@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     document_storage: str = "/app/storage/documents"
     max_document_size_mb: int = 20
     ollama_model: str = "qwen2.5:7b-instruct-q4_K_M"
+    ollama_embedding_model: str = "nomic-embed-text:latest"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

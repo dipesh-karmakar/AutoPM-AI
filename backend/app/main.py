@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pypdf.errors import PdfReadError
 from sqlalchemy.orm import Session
 
 from app.access import ensure_user, require_project_role
@@ -21,8 +22,8 @@ from app.auth import Identity, get_identity
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
-from app.knowledge_service import find_passages, generate_answer
-from app.models import AuditEvent, Document, Membership, Organization, Project, User
+from app.knowledge_service import answer_sources, find_passages, generate_answer, standalone_question
+from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, User
 from app.ollama_service import import_model, list_models
 from app.schemas import (
     AuditOut,
@@ -354,6 +355,7 @@ def delete_document(
     document = (
         db.query(Document)
         .filter(Document.id == document_id, Document.project_id == project_id)
+        .with_for_update()
         .first()
     )
     if document is None:
@@ -377,6 +379,7 @@ def delete_document(
             details=document.original_name,
         )
     )
+    db.query(DocumentSemanticIndex).filter(DocumentSemanticIndex.document_id == document.id).delete()
     db.delete(document)
     db.commit()
 
@@ -440,24 +443,40 @@ def answer_project_question(
         .filter(Document.project_id == project_id, Document.status == "READY")
         .all()
     )
-    passages = find_passages(payload.question, documents)
-    if not passages:
-        return {"answer": "No matching document passages were found. Try different terms.", "sources": []}
-
     try:
         if payload.model and payload.model not in [item["name"] for item in list_models()]:
             raise HTTPException(status_code=400, detail="Choose a locally installed model")
-        answer = generate_answer(payload.question, passages, payload.model)
-    except (httpx.HTTPError, ValueError, TypeError) as error:
-        logger.warning("Local AI request failed: %s", type(error).__name__)
+        history = [turn.model_dump() for turn in payload.history]
+        search_question = standalone_question(payload.question, history, payload.model)
+        passages = find_passages(search_question, documents, db)
+        if not passages:
+            answer = "No relevant document passages were found. Try different terms or check the uploaded documents."
+            sources, citation_status = [], "no_matches"
+        else:
+            result = generate_answer(search_question, passages, payload.model)
+            answer, sources, citation_status = answer_sources(result, passages)
+    except (OSError, PdfReadError) as error:
+        logger.warning("Could not read a project document for semantic indexing: %s", type(error).__name__)
+        audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=503, detail="Could not read a project document for semantic indexing.") from error
+    except httpx.TimeoutException as error:
+        logger.warning("Local AI request timed out: %s", type(error).__name__)
         audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
         raise HTTPException(
             status_code=503,
-            detail="Local AI is unavailable or the model is not installed. Check the Ollama service and model.",
+            detail="Local AI timed out. Large models or first-time indexing can take longer; try a smaller model.",
+        ) from error
+    except (httpx.HTTPError, ValueError) as error:
+        logger.warning("Local AI request failed: %s", error)
+        audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Local AI or semantic indexing is unavailable. Check Ollama and embedding model "
+                   f"'{settings.ollama_embedding_model}'. {error if isinstance(error, ValueError) else ''}".strip(),
         ) from error
 
     audit(db, identity, request, "knowledge.answer", project_id, "success", user.organization_id, project_id)
-    return {"answer": answer, "sources": passages}
+    return {"answer": answer, "sources": sources, "citation_status": citation_status}
 
 
 @app.get("/api/v1/projects/{project_id}/models")

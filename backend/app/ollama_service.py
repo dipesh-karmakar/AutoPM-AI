@@ -14,23 +14,47 @@ import uuid
 import httpx
 from fastapi import UploadFile
 
+from app.config import settings
+
 
 OLLAMA_URL = "http://ollama:11434"
 MAX_MODEL_SIZE = 12 * 1024 * 1024 * 1024
 
 
-def list_models() -> list[dict]:
+def installed_models() -> list[dict]:
     response = httpx.get(f"{OLLAMA_URL}/api/tags", timeout=10, trust_env=False)
     response.raise_for_status()
     result = response.json()
     if not isinstance(result, dict) or not isinstance(result.get("models"), list):
         raise ValueError("Invalid Ollama model list")
-    models = []
     for model in result["models"]:
         if not isinstance(model, dict) or not isinstance(model.get("name"), str):
             raise ValueError("Invalid Ollama model entry")
-        models.append({"name": model["name"], "size": model.get("size", 0)})
-    return models
+    return result["models"]
+
+
+def model_name(name: str) -> str:
+    return name if ":" in name else f"{name}:latest"
+
+
+def list_models() -> list[dict]:
+    embedding_model = model_name(settings.ollama_embedding_model)
+    return [
+        {"name": model["name"], "size": model.get("size", 0)}
+        for model in installed_models()
+        if model_name(model["name"]) != embedding_model
+    ]
+
+
+def embedding_model_digest() -> str:
+    expected = model_name(settings.ollama_embedding_model)
+    for model in installed_models():
+        if model_name(model["name"]) == expected:
+            digest = model.get("digest")
+            if not isinstance(digest, str) or not digest:
+                raise ValueError("Ollama did not provide the embedding model digest")
+            return f"{expected}@{digest}"
+    raise ValueError(f"Embedding model {expected} is not installed")
 
 
 def import_model(file: UploadFile, template_model: str) -> str:

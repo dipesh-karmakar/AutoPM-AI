@@ -50,30 +50,54 @@ GPU workloads.
 
 ```bash
 docker compose --profile ai up -d --build
+docker compose exec ollama ollama pull nomic-embed-text
 docker compose exec ollama ollama pull qwen2.5:7b-instruct-q4_K_M
 docker compose exec ollama ollama pull qwen2.5:1.5b-instruct-q4_K_M
 docker compose exec ollama ollama pull mistral:7b-instruct-v0.3-q4_K_M
 ```
+
+For newer Qwen models, pull `qwen3:8b` (approximately 5.2 GB) or `qwen3:14b`
+(approximately 9.3 GB) with the same `docker compose exec ollama ollama pull`
+command. The 14B model can require CPU offloading on a 12 GB GPU because context
+and runtime overhead also use memory. Its initial load can take several minutes,
+especially on a hard disk; the app waits up to 10 minutes for a model response.
+Refresh the model selector after downloading.
 
 Ollama is available on the host at http://localhost:11434. The Compose port
 mapping also exposes it on other host interfaces; Ollama's API is unauthenticated,
 so restrict network access with a firewall if needed.
 
 Open a project and select **Documents** to configure the model below the upload
-panel and ask about its files. Questions
-and selected passages are sent to the local Ollama container, not a cloud model. The
+panel and ask about its files. Questions, recent conversation and document passages
+are sent to the local Ollama container, not a cloud model. The
 model selector chooses an installed model for the current question; the choice is
-not saved when leaving the page. The default is configured with `OLLAMA_MODEL`.
+not saved when leaving the page. The default is configured with `OLLAMA_MODEL`;
+`OLLAMA_EMBEDDING_MODEL` defaults to `nomic-embed-text:latest` and must be installed
+separately as shown above. The embedding model is not a selectable chat model.
+After changing this setting in `.env`, recreate the backend with
+`docker compose up -d backend`.
 Questions and answers appear together in a chat-style panel with collapsible source
-passages. The chat is temporary and each question is answered independently; previous
-messages are not sent as context. Model thought
-traces and internet search are not currently available; generated links are not verified.
+passages. Only passages referenced by the answer are displayed as citations; the
+interface warns when citations are missing or inconsistent and does not display
+passages when the model reports insufficient evidence. The model's citation
+choices are not independently verified. If it supplies citation numbers without
+inline markers, those numbers are added at the end of the answer.
+The chat is temporary and remains available while switching tabs within the open
+project; it is cleared when leaving the project, reloading the page, or changing
+project documents. The last three completed exchanges (up to 1,500 characters of
+each answer) are sent to help interpret follow-up questions.
+Previous answers are not evidence; answers must be grounded in retrieved passages.
+Model thought traces and internet search are not currently available; generated
+links are not verified. Document questions and follow-up rewrites request
+non-thinking mode when supported, leaving the token budget for the answer.
 Project administrators can also browse for a trusted, single-file GGUF model up to
 12 GiB and import it. Choose an installed chat-template model from the **same model
 family** as the file; a mismatched template may produce unusable answers. Imports
 are shared across projects and may temporarily require additional disk space.
 
-Models are stored on the host in `./ollama/models/` by default, not in Git. To use
+Models are stored on the host in `./ollama/models/` by default, not in Git.
+This is Ollama's managed model store: use `ollama pull` or the GGUF import UI
+to register models rather than copying a GGUF file directly into this directory. To use
 another host directory, set `OLLAMA_MODELS_DIR` in `.env`, copy any existing models
 to that directory, and recreate Ollama with
 `docker compose --profile ai up -d ollama`. Changing the path does not move models
@@ -82,8 +106,18 @@ may still have a named Docker volume; preserve it until its models are copied an
 verified. To stop only the AI service, run `docker compose stop ollama`. The rest of
 the app can run without it.
 
-This is an early prototype: passage selection uses keyword matching, not semantic
-search, and can miss relevant information. It includes draft documents and labels
-their status. AI answers and citations can be wrong; check the displayed passages
-before relying on an answer. PDF page references and OCR are not available yet.
-Development authentication and document handling are not production-ready.
+Questions use local semantic search with an additional keyword match. Document
+passages and embeddings are indexed in the application database on the first
+question and reused until a document, embedding model or indexing format changes.
+The first question after a change can therefore take longer. Indexes are
+deleted with their documents. Documents exceeding 5,000 passages cannot be indexed
+and return an error. The separate **Search project knowledge** remains exact-text
+search.
+
+PDF citations show physical page numbers, including for previously uploaded PDFs.
+Other formats do not have reliable page references and are labelled accordingly.
+OCR is not available, so image-only pages cannot be searched. Semantic retrieval,
+follow-up interpretation, answers and citations can be wrong or miss relevant
+information. Draft documents are included and labelled; check the passages before
+relying on an answer. Development authentication and document handling are not
+production-ready.

@@ -9,7 +9,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -91,6 +91,18 @@ class Document(Base):
     status: Mapped[str] = mapped_column(String(32), default="UPLOADED")
     extracted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class DocumentSemanticIndex(Base):
+    __tablename__ = "document_semantic_indexes"
+
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    document_checksum: Mapped[str] = mapped_column(String(64))
+    model_digest: Mapped[str] = mapped_column(String(255))
+    index_version: Mapped[int] = mapped_column(Integer)
+    chunks: Mapped[list[dict]] = mapped_column(JSON)
 
 
 class AuditEvent(Base):

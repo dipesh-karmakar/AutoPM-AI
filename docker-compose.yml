@@ -35,6 +35,7 @@ services:
       DOCUMENT_STORAGE: ${DOCUMENT_STORAGE:-/app/storage/documents}
       MAX_DOCUMENT_SIZE_MB: ${MAX_DOCUMENT_SIZE_MB:-20}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b-instruct-q4_K_M}
+      OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-nomic-embed-text:latest}
     volumes:
       - ./backend:/app
       - document_storage:/app/storage

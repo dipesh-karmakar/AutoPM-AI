@@ -7,6 +7,7 @@
 # @license   GPL3
 
 from datetime import datetime
+from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -97,9 +98,15 @@ class DocumentOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class KnowledgeTurn(BaseModel):
+    question: str = Field(min_length=2, max_length=1000)
+    answer: str = Field(min_length=1, max_length=1500)
+
+
 class KnowledgeQuestion(BaseModel):
     question: str = Field(min_length=2, max_length=1000)
     model: str | None = Field(default=None, min_length=1, max_length=200)
+    history: list[KnowledgeTurn] = Field(default_factory=list, max_length=3)
 
     @field_validator("question", mode="before")
     @classmethod
@@ -113,9 +120,12 @@ class KnowledgeSource(BaseModel):
     version: str
     approval_status: str
     text: str
+    page_number: int | None = None
+    citation_number: int = Field(ge=1)
     model_config = {"from_attributes": True}
 
 
 class KnowledgeAnswer(BaseModel):
     answer: str
     sources: list[KnowledgeSource]
+    citation_status: Literal["cited", "uncited", "invalid", "no_matches", "unsupported"]

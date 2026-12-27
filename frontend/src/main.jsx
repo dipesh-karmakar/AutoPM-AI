@@ -101,12 +101,14 @@ function ProjectsPage({ projects, loading, openProject }) {
   );
 }
 
-function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
+function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, documentPanels }) {
   const [question, setQuestion] = useState("");
   const [messages, setMessages] = useState([]);
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState("");
   const conversationRef = useRef(null);
+  const previousDocuments = useRef(documentKey);
+  const answerRequest = useRef(0);
   const [models, setModels] = useState([]);
   const [model, setModel] = useState("");
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -143,6 +145,21 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
     const conversation = conversationRef.current;
     if (conversation) conversation.scrollTop = conversation.scrollHeight;
   }, [messages.length]);
+
+  useEffect(() => {
+    if (previousDocuments.current === documentKey) return;
+    previousDocuments.current = documentKey;
+    answerRequest.current += 1;
+    const pending = messages.find((message) => message.status === "pending");
+    setMessages([]);
+    setAsking(false);
+    if (pending) {
+      setQuestion((current) => current || pending.question);
+      setError("Documents changed while answering. Please resend your question.");
+    } else if (messages.length) {
+      setError("Documents changed. The previous chat was cleared.");
+    }
+  }, [documentKey]);
 
   async function importModel(event) {
     event.preventDefault();
@@ -195,20 +212,29 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
     setQuestion("");
     setMessages((current) => [...current, { question: text, model, status: "pending" }]);
     setAsking(true);
+    const history = messages
+      .filter((message) => message.status === "complete")
+      .slice(-3)
+      .map((message) => ({ question: message.question, answer: Array.from(message.answer).slice(0, 1500).join("") }));
+    const requestId = ++answerRequest.current;
     try {
       const answer = await api(`/api/v1/projects/${projectId}/knowledge/answer`, {
         method: "POST",
-        body: JSON.stringify({ question: text, model }),
+        body: JSON.stringify({ question: text, model, history }),
       });
-      setMessages((current) => current.map((message, index) => (
-        index === current.length - 1 ? { ...message, ...answer, status: "complete" } : message
-      )));
+      if (requestId === answerRequest.current) {
+        setMessages((current) => current.map((message, index) => (
+          index === current.length - 1 ? { ...message, ...answer, status: "complete" } : message
+        )));
+      }
     } catch (err) {
-      setMessages((current) => current.map((message, index) => (
-        index === current.length - 1 ? { ...message, error: err.message, status: "error" } : message
-      )));
+      if (requestId === answerRequest.current) {
+        setMessages((current) => current.map((message, index) => (
+          index === current.length - 1 ? { ...message, error: err.message, status: "error" } : message
+        )));
+      }
     } finally {
-      setAsking(false);
+      if (requestId === answerRequest.current) setAsking(false);
     }
   }
 
@@ -282,22 +308,30 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
               <span className="chat-avatar" aria-hidden="true">AI</span>
               <div className="chat-response-content">
                 <span className="chat-label">AI assistant</span>
-                {message.status === "pending" && <p className="chat-pending">Searching documents and preparing an answer...</p>}
+                {message.status === "pending" && <p className="chat-pending">Searching documents and preparing an answer. Loading a large model or indexing may take several minutes...</p>}
                 {message.status === "error" && <p className="alert" role="alert">{message.error}</p>}
                 {message.status === "complete" && (
                   <>
-                    {!message.sources.length && <h3>No matching passages</h3>}
+                    {message.citation_status === "no_matches" && <h3>No matching passages</h3>}
+                    {message.citation_status === "unsupported" && <h3>No supporting passages</h3>}
                     <p className="chat-answer">{message.answer}</p>
+                    {message.citation_status === "uncited" && <p className="hint citation-warning">The model did not cite a source for this answer.</p>}
+                    {message.citation_status === "invalid" && <p className="alert" role="alert">The model's citations are invalid or inconsistent. Check this answer carefully.</p>}
                     {message.sources.length > 0 && (
                       <>
                         <details className="answer-details">
-                          <summary>Source passages ({message.sources.length})</summary>
+                          <summary>Cited passages ({message.sources.length})</summary>
                           <div className="answer-details-content" role="region" aria-label="Source passages" tabIndex={0}>
-                            {message.sources.map((source, sourceIndex) => (
-                              <article key={`${source.document_id}-${sourceIndex}`}>
-                                <h4>[{sourceIndex + 1}] {source.document_name}</h4>
-                                <p className="hint">v{source.version} · {source.approval_status}</p>
-                                <p>{source.text}</p>
+                            {message.sources.map((source) => (
+                              <article className="source-card" key={`${source.document_id}-${source.citation_number}`}>
+                                <div className="source-heading">
+                                  <span className="source-number">[{source.citation_number}]</span>
+                                  <div>
+                                    <h4>{source.document_name}</h4>
+                                    <p className="hint">v{source.version} · {source.approval_status} · {source.page_number != null ? `PDF page ${source.page_number}` : "Page unavailable"}</p>
+                                  </div>
+                                </div>
+                                <p className="source-text">{source.text}</p>
                               </article>
                             ))}
                           </div>
@@ -305,7 +339,7 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
                         <details className="answer-details">
                           <summary>AI model thought</summary>
                           <div className="answer-details-content" role="region" aria-label="AI model thought" tabIndex={0}>
-                            <p>Model thought traces are not available in this app. The answer was generated using {message.model} and keyword-matched document passages.</p>
+                            <p>Model thought traces are not available in this app. The answer was generated using {message.model} and semantically matched document passages.</p>
                           </div>
                         </details>
                       </>
@@ -337,7 +371,7 @@ function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
           <button className="primary" type="submit" disabled={asking || !model || modelsLoading}>{asking ? "Preparing..." : "Send"}</button>
         </div>
         {error && <p className="alert" role="alert">{error}</p>}
-        <p className="chat-footnote">Each question is answered independently. Enter to send; Shift+Enter for a new line.</p>
+        <p className="chat-footnote">The last 3 exchanges are used for follow-up questions while this chat is open. Enter to send; Shift+Enter for a new line.</p>
       </form>
     </section>
     </div>
@@ -420,8 +454,9 @@ function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, upl
   );
   return (
     <KnowledgePanel
-      key={`${projectId}-${documents.map((document) => document.id).join("-")}`}
+      key={projectId}
       projectId={projectId}
+      documentKey={JSON.stringify(documents.map((document) => document.id).sort())}
       canImport={canImport}
       uploadPanel={uploadPanel}
       documentPanels={documentPanels}
@@ -431,6 +466,12 @@ function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, upl
 
 function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId }) {
   const tabs = ["Overview", "Documents", "WBS", "Risks", "Schedule", "Reports"];
+  const [documentsOpenedFor, setDocumentsOpenedFor] = useState(null);
+
+  useEffect(() => {
+    if (tab === "Documents") setDocumentsOpenedFor(project.id);
+  }, [project.id, tab]);
+
   return (
     <>
       <header className="project-header">
@@ -445,25 +486,29 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
           <button key={item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>{item}</button>
         ))}
       </nav>
-      {tab === "Documents" ? (
-        <DocumentsTab
-          projectId={project.id}
-          documents={documents}
-          selectedFile={selectedFile}
-          setSelectedFile={setSelectedFile}
-          uploadDocument={uploadDocument}
-          searchText={searchText}
-          setSearchText={setSearchText}
-          searchDocuments={searchDocuments}
-          searchResults={searchResults}
-          searchStatus={searchStatus}
-          searchedText={searchedText}
-          canDelete={canDelete}
-          canImport={canImport}
-          deleteDocument={deleteDocument}
-          deletingDocumentId={deletingDocumentId}
-        />
-      ) : (
+      {(tab === "Documents" || documentsOpenedFor === project.id) && (
+        <div hidden={tab !== "Documents"}>
+          <DocumentsTab
+            key={project.id}
+            projectId={project.id}
+            documents={documents}
+            selectedFile={selectedFile}
+            setSelectedFile={setSelectedFile}
+            uploadDocument={uploadDocument}
+            searchText={searchText}
+            setSearchText={setSearchText}
+            searchDocuments={searchDocuments}
+            searchResults={searchResults}
+            searchStatus={searchStatus}
+            searchedText={searchedText}
+            canDelete={canDelete}
+            canImport={canImport}
+            deleteDocument={deleteDocument}
+            deletingDocumentId={deletingDocumentId}
+          />
+        </div>
+      )}
+      {tab !== "Documents" && (
         <section className="panel workspace-placeholder">
           <h2>{tab}</h2>
           <p>This project module will be added in the next implementation phase.</p>

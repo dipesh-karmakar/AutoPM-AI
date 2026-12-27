@@ -20,6 +20,11 @@ from app.config import settings
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".docx"}
 
 
+def extract_pdf_pages(stored_name: str) -> list[tuple[int, str]]:
+    reader = PdfReader(os.path.join(settings.document_storage, stored_name))
+    return [(number, page.extract_text() or "") for number, page in enumerate(reader.pages, start=1)]
+
+
 def save_document(file: UploadFile) -> tuple[str, str, int, str]:
     name = os.path.basename(file.filename or "document")
     extension = os.path.splitext(name)[1].lower()
@@ -52,9 +57,7 @@ def extract_document_text(stored_name: str, original_name: str) -> str:
     extension = os.path.splitext(original_name)[1].lower()
 
     if extension == ".pdf":
-        reader = PdfReader(full_path)
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n".join(pages)
+        return "\n".join(text for _, text in extract_pdf_pages(stored_name))
 
     if extension == ".docx":
         document = WordDocument(full_path)
