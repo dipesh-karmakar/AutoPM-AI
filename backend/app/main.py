@@ -11,7 +11,8 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+import httpx
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -20,7 +21,9 @@ from app.auth import Identity, get_identity
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
+from app.knowledge_service import find_passages, generate_answer
 from app.models import AuditEvent, Document, Membership, Organization, Project, User
+from app.ollama_service import import_model, list_models
 from app.schemas import (
     AuditOut,
     MembershipCreate,
@@ -28,6 +31,8 @@ from app.schemas import (
     OrganizationCreate,
     OrganizationOut,
     DocumentOut,
+    KnowledgeAnswer,
+    KnowledgeQuestion,
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
@@ -417,4 +422,79 @@ def search_documents(
                 }
             )
     return {"query": search_text, "results": results}
+
+
+@app.post("/api/v1/projects/{project_id}/knowledge/answer", response_model=KnowledgeAnswer)
+def answer_project_question(
+    project_id: str,
+    payload: KnowledgeQuestion,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(
+        project_id, {"viewer", "member", "manager", "admin"}, db, identity
+    )
+    documents = (
+        db.query(Document)
+        .filter(Document.project_id == project_id, Document.status == "READY")
+        .all()
+    )
+    passages = find_passages(payload.question, documents)
+    if not passages:
+        return {"answer": "No matching document passages were found. Try different terms.", "sources": []}
+
+    try:
+        if payload.model and payload.model not in [item["name"] for item in list_models()]:
+            raise HTTPException(status_code=400, detail="Choose a locally installed model")
+        answer = generate_answer(payload.question, passages, payload.model)
+    except (httpx.HTTPError, ValueError, TypeError) as error:
+        logger.warning("Local AI request failed: %s", type(error).__name__)
+        audit(db, identity, request, "knowledge.answer", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Local AI is unavailable or the model is not installed. Check the Ollama service and model.",
+        ) from error
+
+    audit(db, identity, request, "knowledge.answer", project_id, "success", user.organization_id, project_id)
+    return {"answer": answer, "sources": passages}
+
+
+@app.get("/api/v1/projects/{project_id}/models")
+def project_models(
+    project_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    try:
+        return {"models": list_models(), "default": settings.ollama_model}
+    except (httpx.HTTPError, ValueError, TypeError) as error:
+        logger.warning("Could not list local models: %s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Local AI is unavailable. Check the Ollama service.") from error
+
+
+@app.post("/api/v1/projects/{project_id}/models/import", status_code=201)
+def import_project_model(
+    project_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    template_model: str = Form(...),
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"admin"}, db, identity)
+    try:
+        name = import_model(file, template_model)
+    except ValueError as error:
+        audit(db, identity, request, "model.import", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (httpx.HTTPError, OSError) as error:
+        logger.warning("Local model import failed: %s", type(error).__name__)
+        audit(db, identity, request, "model.import", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=503, detail="Model import failed. Check Ollama and available disk space.") from error
+    finally:
+        file.file.close()
+    audit(db, identity, request, "model.import", project_id, "success", user.organization_id, project_id, name)
+    return {"name": name}
 

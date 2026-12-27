@@ -8,7 +8,7 @@
 # @license   GPL3
 */
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 
@@ -37,7 +37,7 @@ function CommandCentre({ projects, openProject, createProject, name, setName, cu
           <p className="eyebrow">PROJECT PORTFOLIO</p>
           <h1>Command Centre</h1>
         </div>
-        <span className="status">SYSTEM OK</span>
+        <span className="status">DEVELOPMENT</span>
       </header>
       <section className="metrics">
         <article><span>Active projects</span><strong>{projects.length}</strong></article>
@@ -101,9 +101,207 @@ function ProjectsPage({ projects, loading, openProject }) {
   );
 }
 
-function DocumentsTab({ documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, canDelete, deleteDocument, deletingDocumentId }) {
+function KnowledgePanel({ projectId, canImport, uploadPanel, documentPanels }) {
+  const [question, setQuestion] = useState("");
+  const [result, setResult] = useState(null);
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState("");
+  const [models, setModels] = useState([]);
+  const [model, setModel] = useState("");
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelError, setModelError] = useState("");
+  const [modelFile, setModelFile] = useState(null);
+  const [templateModel, setTemplateModel] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState("");
+
+  async function loadModels(preferred = "") {
+    setModelsLoading(true);
+    setModelError("");
+    try {
+      const data = await api(`/api/v1/projects/${projectId}/models`);
+      setModels(data.models);
+      setModel((current) => {
+        const names = data.models.map((item) => item.name);
+        return [preferred, current, data.default, names[0]].find((name) => names.includes(name)) || "";
+      });
+    } catch (err) {
+      setModels([]);
+      setModel("");
+      setModelError(err.message);
+    } finally {
+      setModelsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadModels();
+  }, [projectId]);
+
+  async function importModel(event) {
+    event.preventDefault();
+    setModelError("");
+    setImportMessage("");
+    if (!modelFile || !modelFile.name.toLowerCase().endsWith(".gguf")) {
+      setModelError("Choose a GGUF model file to import.");
+      return;
+    }
+    if (modelFile.size > 12 * 1024 * 1024 * 1024) {
+      setModelError("Model files must be 12 GiB or smaller.");
+      return;
+    }
+    if (!templateModel) {
+      setModelError("Choose a chat template from the same model family.");
+      return;
+    }
+    setImporting(true);
+    const formData = new FormData();
+    formData.append("file", modelFile);
+    formData.append("template_model", templateModel);
+    try {
+      const response = await fetch(`${API_URL}/api/v1/projects/${projectId}/models/import`, {
+        method: "POST",
+        headers: { "X-Dev-User": "demo-project-manager" },
+        body: formData,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Model import failed");
+      setModelFile(null);
+      setTemplateModel("");
+      event.target.reset();
+      await loadModels(data.name);
+      setImportMessage(`Imported ${data.name}.`);
+    } catch (err) {
+      setModelError(err.message);
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function askQuestion(event) {
+    event.preventDefault();
+    const text = question.trim();
+    if (text.length < 2) {
+      setError("Enter a question with at least 2 characters.");
+      setResult(null);
+      return;
+    }
+    setError("");
+    setResult(null);
+    setAsking(true);
+    try {
+      const answer = await api(`/api/v1/projects/${projectId}/knowledge/answer`, {
+        method: "POST",
+        body: JSON.stringify({ question: text, model }),
+      });
+      setResult({ ...answer, question: text, model });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setAsking(false);
+    }
+  }
+
   return (
     <section className="document-layout">
+    <div className="document-sidebar">
+    {uploadPanel}
+    <section className="panel model-panel">
+      <div className="panel-heading">
+        <h2>AI model</h2>
+        <span className="status">{models.length ? `${models.length} MODELS` : "LOCAL AI"}</span>
+      </div>
+      <div className="model-settings">
+        <label>
+          AI model
+          <select value={model} onChange={(event) => { setModel(event.target.value); setResult(null); setError(""); }} disabled={modelsLoading || !models.length || asking}>
+            {!models.length && <option value="">{modelsLoading ? "Loading models..." : "No local models available"}</option>}
+            {models.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
+          </select>
+        </label>
+        <button className="secondary" type="button" onClick={() => loadModels()} disabled={modelsLoading}>Refresh models</button>
+      </div>
+      {modelError && <p className="alert" role="alert">{modelError}</p>}
+      {importMessage && <p className="hint" role="status">{importMessage}</p>}
+      {canImport && (
+        <details className="model-import">
+          <summary>Import a local GGUF model</summary>
+          <p className="hint">Choose a compatible single-file GGUF model, up to 12 GiB, and an installed chat template from the same model family. The file is copied into local Ollama storage; large imports can take several minutes.</p>
+          <form onSubmit={importModel}>
+            <div className="import-fields">
+              <label>Model file<input type="file" accept=".gguf" onChange={(event) => setModelFile(event.target.files[0] || null)} /></label>
+              <label>Chat template (same model family)
+                <select value={templateModel} onChange={(event) => setTemplateModel(event.target.value)} required>
+                  <option value="">Select a template model</option>
+                  {models.map((item) => <option value={item.name} key={item.name}>{item.name}</option>)}
+                </select>
+              </label>
+            </div>
+            <button className="secondary" type="submit" disabled={importing}>{importing ? "Importing..." : "Import model"}</button>
+          </form>
+        </details>
+      )}
+    </section>
+    </div>
+    <div className="document-content">
+    {documentPanels}
+    <section className="panel knowledge-panel">
+      <div className="panel-heading">
+        <div><p className="eyebrow">LOCAL AI ASSISTANT</p><h2>Ask about project documents</h2></div>
+      </div>
+      <p className="hint">Answers use matching passages from this project. Verify the sources, especially drafts. Internet search is not connected; links in answers are not verified.</p>
+      <form onSubmit={askQuestion}>
+        <label>
+          Your question
+          <input value={question} onChange={(event) => setQuestion(event.target.value)} maxLength={1000} placeholder="What is the scope for eCall?" />
+        </label>
+        <button className="primary" type="submit" disabled={asking || !model || modelsLoading}>{asking ? "Preparing answer..." : "Ask"}</button>
+      </form>
+    </section>
+    <section className="panel knowledge-answer" aria-labelledby="answer-heading">
+      <h2 id="answer-heading">AI-generated answer</h2>
+      <div aria-live="polite">
+        {asking && <p className="hint">Searching passages and preparing an answer. This may take a moment.</p>}
+        {error && <p className="alert" role="alert">{error}</p>}
+        {!asking && !error && !result && <p className="empty">Your answer will appear here after you ask a question.</p>}
+        {result && (
+          <div>
+            <p className="hint">Question: {result.question}</p>
+            {!result.sources.length && <h3>No matching passages</h3>}
+            <p>{result.answer}</p>
+            {result.sources.length > 0 && (
+              <>
+                <details className="answer-details">
+                  <summary>Source passages ({result.sources.length})</summary>
+                  <div className="answer-details-content" role="region" aria-label="Source passages" tabIndex={0}>
+                    {result.sources.map((source, index) => (
+                      <article key={`${source.document_id}-${index}`}>
+                        <h4>[{index + 1}] {source.document_name}</h4>
+                        <p className="hint">v{source.version} · {source.approval_status}</p>
+                        <p>{source.text}</p>
+                      </article>
+                    ))}
+                  </div>
+                </details>
+                <details className="answer-details">
+                  <summary>AI model thought</summary>
+                  <div className="answer-details-content" role="region" aria-label="AI model thought" tabIndex={0}>
+                    <p>Model thought traces are not available in this app. The answer was generated using {result.model} and keyword-matched document passages.</p>
+                  </div>
+                </details>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+    </div>
+    </section>
+  );
+}
+
+function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId }) {
+  const uploadPanel = (
       <form className="panel upload-panel" onSubmit={uploadDocument}>
         <h2>Upload document</h2>
         <p className="hint">PDF, DOCX, TXT, MD or CSV. Maximum 20 MB.</p>
@@ -119,7 +317,9 @@ function DocumentsTab({ documents, selectedFile, setSelectedFile, uploadDocument
         {selectedFile && <p className="selected-file">{selectedFile.name}</p>}
         <button className="primary" type="submit">Upload to project</button>
       </form>
-
+  );
+  const documentPanels = (
+    <>
       <div className="panel document-panel">
         <div className="panel-heading">
           <h2>Project documents</h2>
@@ -152,10 +352,17 @@ function DocumentsTab({ documents, selectedFile, setSelectedFile, uploadDocument
 
       <div className="panel search-panel">
         <h2>Search project knowledge</h2>
+        <p className="hint">Search for an exact word or phrase in uploaded document text. This does not answer questions yet.</p>
         <form onSubmit={searchDocuments}>
-          <input value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Search uploaded documents" />
-          <button className="primary" type="submit">Search</button>
+          <input aria-label="Search uploaded documents" value={searchText} onChange={(event) => setSearchText(event.target.value)} placeholder="Enter a word or phrase" />
+          <button className="primary" type="submit" disabled={searchStatus === "loading"}>{searchStatus === "loading" ? "Searching..." : "Search"}</button>
         </form>
+        <div role="status" aria-live="polite">
+          {searchStatus === "loading" && <p className="hint">Searching documents...</p>}
+          {searchStatus === "complete" && searchResults.length === 0 && (
+            <p className="empty">No results for "{searchedText}". Try a different word or phrase.</p>
+          )}
+        </div>
         {searchResults.map((result) => (
           <article className="search-result" key={result.document_id}>
             <h3>{result.document_name}</h3>
@@ -164,11 +371,20 @@ function DocumentsTab({ documents, selectedFile, setSelectedFile, uploadDocument
           </article>
         ))}
       </div>
-    </section>
+    </>
+  );
+  return (
+    <KnowledgePanel
+      key={`${projectId}-${documents.map((document) => document.id).join("-")}`}
+      projectId={projectId}
+      canImport={canImport}
+      uploadPanel={uploadPanel}
+      documentPanels={documentPanels}
+    />
   );
 }
 
-function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, canDelete, deleteDocument, deletingDocumentId }) {
+function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId }) {
   const tabs = ["Overview", "Documents", "WBS", "Risks", "Schedule", "Reports"];
   return (
     <>
@@ -186,6 +402,7 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
       </nav>
       {tab === "Documents" ? (
         <DocumentsTab
+          projectId={project.id}
           documents={documents}
           selectedFile={selectedFile}
           setSelectedFile={setSelectedFile}
@@ -194,7 +411,10 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
           setSearchText={setSearchText}
           searchDocuments={searchDocuments}
           searchResults={searchResults}
+          searchStatus={searchStatus}
+          searchedText={searchedText}
           canDelete={canDelete}
+          canImport={canImport}
           deleteDocument={deleteDocument}
           deletingDocumentId={deletingDocumentId}
         />
@@ -217,6 +437,10 @@ function App() {
   const [deletingDocumentId, setDeletingDocumentId] = useState("");
   const [searchText, setSearchText] = useState("");
   const [searchResults, setSearchResults] = useState([]);
+  const [searchStatus, setSearchStatus] = useState("idle");
+  const [searchedText, setSearchedText] = useState("");
+  const searchRequest = useRef(0);
+  const documentsRequest = useRef(0);
   const [selectedFile, setSelectedFile] = useState(null);
   const [me, setMe] = useState(null);
   const [name, setName] = useState("");
@@ -246,18 +470,24 @@ function App() {
   }, []);
 
   async function loadDocuments(projectId) {
+    const requestId = ++documentsRequest.current;
     try {
       const result = await api(`/api/v1/projects/${projectId}/documents`);
-      setDocuments(result);
+      if (requestId === documentsRequest.current) setDocuments(result);
     } catch (err) {
-      setError(err.message);
+      if (requestId === documentsRequest.current) setError(err.message);
     }
   }
 
   async function openProject(project) {
+    searchRequest.current += 1;
     setSelectedProject(project);
     setProjectTab("Overview");
+    setDocuments([]);
+    setSearchText("");
     setSearchResults([]);
+    setSearchStatus("idle");
+    setSearchedText("");
     setActivePage("Project");
     await loadDocuments(project.id);
   }
@@ -296,6 +526,9 @@ function App() {
       if (!response.ok) {
         throw new Error((await response.json()).detail || "Upload failed");
       }
+      searchRequest.current += 1;
+      setSearchResults([]);
+      setSearchStatus("idle");
       setSelectedFile(null);
       await loadDocuments(selectedProject.id);
     } catch (err) {
@@ -305,17 +538,32 @@ function App() {
 
   async function searchDocuments(event) {
     event.preventDefault();
-    if (!selectedProject || searchText.length < 2) {
+    const query = searchText.trim();
+    if (!selectedProject || query.length < 2) {
+      searchRequest.current += 1;
+      setSearchResults([]);
+      setSearchStatus("idle");
       setError("Enter at least 2 characters");
       return;
     }
+    const requestId = ++searchRequest.current;
+    setError("");
+    setSearchResults([]);
+    setSearchedText(query);
+    setSearchStatus("loading");
     try {
       const result = await api(
-        `/api/v1/projects/${selectedProject.id}/documents/search?q=${encodeURIComponent(searchText)}`
+        `/api/v1/projects/${selectedProject.id}/documents/search?q=${encodeURIComponent(query)}`
       );
-      setSearchResults(result.results);
+      if (requestId === searchRequest.current) {
+        setSearchResults(result.results);
+        setSearchStatus("complete");
+      }
     } catch (err) {
-      setError(err.message);
+      if (requestId === searchRequest.current) {
+        setSearchStatus("idle");
+        setError(err.message);
+      }
     }
   }
 
@@ -330,8 +578,10 @@ function App() {
       await api(`/api/v1/projects/${selectedProject.id}/documents/${document.id}`, {
         method: "DELETE",
       });
+      searchRequest.current += 1;
       setDocuments((current) => current.filter((item) => item.id !== document.id));
-      setSearchResults((current) => current.filter((item) => item.document_id !== document.id));
+      setSearchResults([]);
+      setSearchStatus("idle");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -346,13 +596,14 @@ function App() {
   return (
     <div className="app-shell">
       <aside>
-        <div className="brand">AutoPM <span>AI</span></div>
+        <div className="brand"><span className="brand-mark">A</span><div>AutoPM <span>AI</span><small>PROJECT INTELLIGENCE</small></div></div>
+        <p className="nav-label">WORKSPACE</p>
         <nav>
           <button className={activePage === "Command Centre" ? "active" : ""} onClick={() => navigate("Command Centre")}>Command Centre</button>
           <button className={activePage === "Projects" ? "active" : ""} onClick={() => navigate("Projects")}>Projects</button>
           <button className={activePage === "AI Assistant" ? "active" : ""} onClick={() => navigate("AI Assistant")}>AI Assistant</button>
         </nav>
-        <div className="profile">{me?.user?.display_name || "Loading..."}</div>
+        <div className="profile"><span className="avatar">D</span><div><strong>{me?.user?.display_name || "Loading..."}</strong><small>Development workspace</small></div></div>
       </aside>
       <main>
         {error && <div className="alert">{error}</div>}
@@ -387,9 +638,12 @@ function App() {
             setSearchText={setSearchText}
             searchDocuments={searchDocuments}
             searchResults={searchResults}
+            searchStatus={searchStatus}
+            searchedText={searchedText}
             canDelete={["member", "manager", "admin"].includes(
               me?.projects?.find((project) => project.id === selectedProject.id)?.role
             )}
+            canImport={me?.projects?.find((project) => project.id === selectedProject.id)?.role === "admin"}
             deleteDocument={deleteDocument}
             deletingDocumentId={deletingDocumentId}
           />
@@ -397,7 +651,7 @@ function App() {
         {activePage === "AI Assistant" && (
           <section className="panel workspace-placeholder">
             <h1>AI Assistant</h1>
-            <p>Project knowledge assistant will be added after document grounding is completed.</p>
+            <p>This module will be available in a future phase.</p>
           </section>
         )}
       </main>

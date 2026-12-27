@@ -7,7 +7,7 @@
 # @license   GPL3
 
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class OrganizationOut(BaseModel):
@@ -95,3 +95,27 @@ class DocumentOut(BaseModel):
     status: str
     created_at: datetime
     model_config = {"from_attributes": True}
+
+
+class KnowledgeQuestion(BaseModel):
+    question: str = Field(min_length=2, max_length=1000)
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def trim_question(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class KnowledgeSource(BaseModel):
+    document_id: str
+    document_name: str
+    version: str
+    approval_status: str
+    text: str
+    model_config = {"from_attributes": True}
+
+
+class KnowledgeAnswer(BaseModel):
+    answer: str
+    sources: list[KnowledgeSource]

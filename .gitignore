@@ -16,4 +16,5 @@ dist/
 coverage/
 *.db
 test_storage/
+ollama/models/
 

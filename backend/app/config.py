@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     document_storage: str = "/app/storage/documents"
     max_document_size_mb: int = 20
+    ollama_model: str = "qwen2.5:7b-instruct-q4_K_M"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
