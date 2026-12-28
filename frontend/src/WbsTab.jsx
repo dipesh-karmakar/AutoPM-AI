@@ -26,43 +26,45 @@ function newItem(parentId) {
   };
 }
 
-function WbsItemEditor({ item, number, sources, parentOptions, imported, canEdit, busy, onChange, onRemove }) {
+function WbsItemEditor({ item, number, depth, sources, parentOptions, imported, canEdit, busy, onChange, onAddChild, onRemove }) {
   const [open, setOpen] = useState(false);
   return (
-    <details className="wbs-item" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>
-        <span className="wbs-code">{number}</span>
-        <span className="wbs-item-title">{item.title || "Untitled item"}</span>
-        {item.source_ref && <span className="wbs-source-ref">{item.source_ref}</span>}
-        {item.user_edited && <span className="wbs-edited">EDITED</span>}
-        {item.effort_days != null && <span className="wbs-effort">{item.effort_days} person-days*</span>}
-      </summary>
-      {open && <div className="wbs-editor">
+    <>
+      <tr className={item.parent_id ? "" : "wbs-workstream-row"}>
+        <th scope="row" className="wbs-code">{number}</th>
+        <td>
+          <div className="wbs-title-cell" style={{ paddingLeft: `${Math.min(depth, 6) * 16}px` }}>
+            <input aria-label={`Title for ${number}`} value={item.title} disabled={!canEdit || busy}
+              onChange={(event) => onChange("title", event.target.value)} />
+            {(item.source_ref || item.user_edited) && <div className="wbs-cell-meta">
+              {item.source_ref && <span className="wbs-source-ref">{item.source_ref}</span>}
+              {item.user_edited && <span className="wbs-edited">EDITED</span>}
+            </div>}
+          </div>
+        </td>
+        <td><textarea aria-label={`Description for ${number}`} rows={2} value={item.description} disabled={!canEdit || busy}
+          onChange={(event) => onChange("description", event.target.value)} /></td>
+        <td><input aria-label={`Owner for ${number}`} value={item.owner} disabled={!canEdit || busy}
+          onChange={(event) => onChange("owner", event.target.value)} /></td>
+        <td><input aria-label={`Effort in person-days for ${number}`} type="number" min="0" step="any"
+          value={item.effort_days ?? ""} disabled={!canEdit || busy}
+          onChange={(event) => onChange("effort_days", event.target.value === "" ? null : Number(event.target.value))} /></td>
+        <td><textarea aria-label={`Dependencies for ${number}, one per line`} rows={2} value={item.dependenciesText}
+          disabled={!canEdit || busy} onChange={(event) => onChange("dependenciesText", event.target.value)} /></td>
+        <td className="wbs-row-actions">
+          <button type="button" className="secondary" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} details for ${number}`}
+            onClick={() => setOpen(!open)}>{open ? "Close" : "Details"}</button>
+          {canEdit && <button type="button" className="secondary" disabled={busy} aria-label={`Add child to ${number}`}
+            onClick={onAddChild}>+ Child</button>}
+        </td>
+      </tr>
+      {open && <tr className="wbs-details-row"><td colSpan={7}><div className="wbs-editor">
         <p className="hint">Item ID: {item.id}</p>
-        <label>Title
-          <input value={item.title} disabled={!canEdit || busy} onChange={(event) => onChange("title", event.target.value)} />
-        </label>
         <label>Parent item
           <select value={item.parent_id || ""} disabled={!canEdit || busy} onChange={(event) => onChange("parent_id", event.target.value || null)}>
             <option value="">Top level</option>
             {parentOptions(item).map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
           </select>
-        </label>
-        <label>Description
-          <textarea value={item.description} rows={3} disabled={!canEdit || busy} onChange={(event) => onChange("description", event.target.value)} />
-        </label>
-        <div className="wbs-fields">
-          <label>Owner (optional)
-            <input value={item.owner} disabled={!canEdit || busy} onChange={(event) => onChange("owner", event.target.value)} />
-          </label>
-          <label>Effort (person-days)
-            <input type="number" min="0" step="any" value={item.effort_days ?? ""} disabled={!canEdit || busy}
-              onChange={(event) => onChange("effort_days", event.target.value === "" ? null : Number(event.target.value))} />
-          </label>
-        </div>
-        <label>Dependencies (one per line)
-          <textarea value={item.dependenciesText} rows={2} disabled={!canEdit || busy}
-            onChange={(event) => onChange("dependenciesText", event.target.value)} />
         </label>
         {item.source_ids.length > 0 ? (
           <details className="answer-details">
@@ -83,8 +85,8 @@ function WbsItemEditor({ item, number, sources, parentOptions, imported, canEdit
           </details>
         ) : !imported && item.parent_id && <p className="hint">No source reference; verify this item against the project documents.</p>}
         {canEdit && <button className="delete-document" type="button" disabled={busy} onClick={onRemove}>Remove item</button>}
-      </div>}
-    </details>
+      </div></td></tr>}
+    </>
   );
 }
 
@@ -286,13 +288,15 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
   }
   const groups = childrenByParent.get(null) || [];
   const numbers = new Map();
-  const stack = groups.map((item, index) => [item, `${index + 1}`]).reverse();
+  const rows = [];
+  const stack = groups.map((item, index) => [item, `${index + 1}`, 0]).reverse();
   while (stack.length) {
-    const [item, number] = stack.pop();
+    const [item, number, depth] = stack.pop();
     numbers.set(item.id, number);
+    rows.push({ item, number, depth });
     const children = childrenByParent.get(item.id) || [];
     for (let index = children.length - 1; index >= 0; index -= 1) {
-      stack.push([children[index], `${number}.${index + 1}`]);
+      stack.push([children[index], `${number}.${index + 1}`, depth + 1]);
     }
   }
 
@@ -314,20 +318,6 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
     }));
   }
 
-  function renderItem(item) {
-    const children = childrenByParent.get(item.id) || [];
-    return (
-      <section className={item.parent_id ? "wbs-node" : "wbs-group"} key={item.id}>
-        <WbsItemEditor item={item} number={numbers.get(item.id)} sources={sources} parentOptions={parentOptions}
-          imported={Boolean(draft.import_filename)} canEdit={canEdit} busy={busy}
-          onChange={(field, value) => changeItem(item.id, field, value)} onRemove={() => removeItem(item)} />
-        {(children.length > 0 || canEdit) && <div className="wbs-children">
-          {children.map(renderItem)}
-          {canEdit && <button className="secondary wbs-add" type="button" disabled={busy} onClick={() => addItem(item.id)}>Add child item</button>}
-        </div>}
-      </section>
-    );
-  }
   const currentDocuments = new Map(documents.map((document) => [document.id, document]));
   const sources = draft?.sources.map((source) => ({
     ...source,
@@ -432,10 +422,25 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
                 </span>
               ))}
             </div>
-            <div className="wbs-tree">
-              {groups.map(renderItem)}
-              {canEdit && <button className="secondary wbs-add" type="button" disabled={busy} onClick={() => addItem(null)}>Add workstream</button>}
+            <p className="hint">Scroll sideways to see all columns. Edit cells directly; enter dependencies one per line. Use Details to change a parent or review sources.</p>
+            <div className="wbs-table-wrap" role="region" aria-label="WBS spreadsheet" tabIndex={0}>
+              <table className="wbs-table">
+                <thead><tr>
+                  <th scope="col">WBS</th><th scope="col">Work item</th><th scope="col">Description</th>
+                  <th scope="col">Owner</th><th scope="col">Effort<br />(person-days)*</th>
+                  <th scope="col">Dependencies</th><th scope="col">Actions</th>
+                </tr></thead>
+                <tbody>
+                  {rows.map(({ item, number, depth }) => (
+                    <WbsItemEditor key={item.id} item={item} number={number} depth={depth} sources={sources}
+                      parentOptions={parentOptions} imported={Boolean(draft.import_filename)} canEdit={canEdit} busy={busy}
+                      onChange={(field, value) => changeItem(item.id, field, value)}
+                      onAddChild={() => addItem(item.id)} onRemove={() => removeItem(item)} />
+                  ))}
+                </tbody>
+              </table>
             </div>
+            {canEdit && <button className="secondary wbs-add" type="button" disabled={busy} onClick={() => addItem(null)}>Add workstream</button>}
           </>
         )}
       </section>

@@ -228,7 +228,9 @@ tracking requires a single backend worker/instance. Restarting the backend
 interrupts its tracked requests.
 
 Project members can edit nested WBS items, owners, effort and dependencies, then
-save the draft. Viewers can read drafts but cannot
+save the draft. The spreadsheet-style table supports direct cell editing; use
+**Details** on a row to change its parent, review sources or remove it, and
+**+ Child** to add a nested item. Viewers can read drafts but cannot
 generate or edit them. Unsaved changes remain
 local until saved; concurrent edits require reloading rather than overwriting.
 
