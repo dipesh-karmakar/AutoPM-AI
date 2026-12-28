@@ -271,11 +271,16 @@ are marked unavailable. Deleting a document does not delete WBS drafts derived f
 
 ## Gantt schedules
 
-Open a project's **Gantt** tab and import a native Microsoft Project `.mpp`
+Open a project's **Schedule** tab and import a native Microsoft Project `.mpp`
 file. Members, managers and admins can import; viewers can inspect saved
 schedules. Each import creates a separate, read-only schedule version and does
 not modify WBS drafts. The original file is not retained. The upload limit is
 `MAX_DOCUMENT_SIZE_MB` (20 MiB by default).
+
+The project Overview visualizes the latest imported schedule. Select a progress
+category to explore its tasks; summary rows are excluded from the counts. In
+Schedule, the progress chart and task search filter the table and timeline.
+Filtering hides dependency arrows whose endpoints are not visible.
 
 The table displays task IDs, names, start and finish times, durations,
 predecessors and lag, resource assignments, percent complete, milestones,
@@ -289,4 +294,4 @@ The chart uses calendar-day positions and approximate progress fills; it does
 not calculate working calendars, dependency lag, critical paths or a new
 schedule. Imported source values are shown without recalculation. A resource
 pool with no tasks cannot be displayed as a schedule. Previous WBS imports did
-not retain scheduling dates, so import the `.mpp` file again in **Gantt**.
+not retain scheduling dates, so import the `.mpp` file again in **Schedule**.

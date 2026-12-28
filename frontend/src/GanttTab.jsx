@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import ScheduleInsights, { taskStatus } from "./ScheduleInsights";
 
 const DAY = 86400000;
 const ROW_HEIGHT = 38;
@@ -26,9 +27,14 @@ function dayLabel(day) {
   return new Date(day * DAY).toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
 }
 
-function scheduleLayout(tasks, scale) {
+function scheduleLayout(tasks, scale, filter, query) {
   const byId = new Map(tasks.map((task) => [task.uid, task]));
-  const rows = tasks.map((task, index) => {
+  const search = query.trim().toLocaleLowerCase();
+  const visible = tasks.filter((task) => {
+    if (filter !== "all" && (task.summary || taskStatus(task) !== filter)) return false;
+    return !search || [task.name, task.task_id, task.assignees].some((value) => String(value ?? "").toLocaleLowerCase().includes(search));
+  });
+  const rows = visible.map((task, index) => {
     let depth = 0;
     let parent = task.parent_uid;
     const visited = new Set([task.uid]);
@@ -82,8 +88,8 @@ function scheduleLayout(tasks, scale) {
   return { rows, scheduled, first, last, width, months, weeks, links };
 }
 
-function GanttChart({ schedule, scale }) {
-  const layout = useMemo(() => scheduleLayout(schedule.tasks, scale), [schedule.tasks, scale]);
+function GanttChart({ schedule, scale, filter, query }) {
+  const layout = useMemo(() => scheduleLayout(schedule.tasks, scale, filter, query), [schedule.tasks, scale, filter, query]);
   const taskIds = new Set(schedule.tasks.map((task) => task.uid));
   const missingDates = layout.rows.length - layout.scheduled.length;
   function dependencyText(task) {
@@ -96,6 +102,8 @@ function GanttChart({ schedule, scale }) {
 
   return (
     <>
+      <p className="hint" aria-live="polite">Showing {layout.rows.length} of {schedule.tasks.length} schedule rows.{(filter !== "all" || query.trim()) && " Dependency arrows only connect visible tasks."}</p>
+      {layout.rows.length === 0 ? <p className="empty">No schedule rows match these filters.</p> : <>
       {missingDates > 0 && <p className="hint">{missingDates} task(s) have missing or invalid dates and are shown without a timeline bar.</p>}
       {!layout.scheduled.length && <p className="hint">No tasks have valid dates for the timeline. Imported values are still shown in the table.</p>}
       <div className="gantt-scroll" role="region" aria-label="Gantt chart" tabIndex={0}>
@@ -167,6 +175,7 @@ function GanttChart({ schedule, scale }) {
         </div>
       </div>
       <p className="hint">Bars show calendar days, not working calendars. Progress fill is approximate; dependency arrows show relationship type, not calculated scheduling or lag.</p>
+      </>}
     </>
   );
 }
@@ -176,6 +185,8 @@ export default function GanttTab({ api, projectId, canEdit }) {
   const [schedule, setSchedule] = useState(null);
   const [file, setFile] = useState(null);
   const [scale, setScale] = useState(12);
+  const [filter, setFilter] = useState("all");
+  const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
@@ -251,7 +262,16 @@ export default function GanttTab({ api, projectId, canEdit }) {
           </select></label>
         </div>
         <p className="hint">{schedule.task_count} tasks · Scroll the table and timeline horizontally to explore. Source values may be missing, and external dependencies may not have arrows.</p>
-        <GanttChart schedule={schedule} scale={scale} />
+          <div className="schedule-insights">
+            <div>
+              <p className="eyebrow">EXPLORE THE SCHEDULE</p>
+              <h3>Progress breakdown</h3>
+              <p className="hint">Select a status to filter the chart. Summary rows are excluded from the breakdown.</p>
+              <label>Search tasks<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Task, ID or assignee" /></label>
+            </div>
+            <ScheduleInsights tasks={schedule.tasks} selected={filter} onSelect={setFilter} />
+          </div>
+          <GanttChart schedule={schedule} scale={scale} filter={filter} query={query} />
       </>}
     </section>
   );
