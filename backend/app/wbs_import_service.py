@@ -174,9 +174,8 @@ def project_items(file, extension):
         jpype.java.lang.Thread.detach()
 
 
-def read_project_items(file, extension):
+def read_project_file(file, extension):
     from java.io import FileInputStream
-    from org.mpxj import TimeUnit
     from org.mpxj.mpp import MPPReader
     from org.mpxj.mspdi import MSPDIReader
 
@@ -193,6 +192,13 @@ def read_project_items(file, extension):
             stream.close()
     if project is None:
         raise ValueError("The Project file could not be read.")
+    return project
+
+
+def read_project_items(file, extension):
+    from org.mpxj import TimeUnit
+
+    project = read_project_file(file, extension)
 
     tasks = []
     task_ids = {}

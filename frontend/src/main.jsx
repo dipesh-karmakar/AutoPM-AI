@@ -11,6 +11,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import WbsTab from "./WbsTab";
+import GanttTab from "./GanttTab";
 import ModelPanel from "./ModelPanel";
 import useAiOperation from "./useAiOperation";
 import "./styles.css";
@@ -383,9 +384,10 @@ function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, upl
 }
 
 function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, setWbsDirty }) {
-  const tabs = ["Overview", "Documents", "WBS", "Risks", "Schedule", "Reports"];
+  const tabs = ["Overview", "Documents", "WBS", "Gantt", "Risks", "Schedule", "Reports"];
   const [documentsOpenedFor, setDocumentsOpenedFor] = useState(null);
   const [wbsOpenedFor, setWbsOpenedFor] = useState(null);
+  const [ganttOpenedFor, setGanttOpenedFor] = useState(null);
   const [models, setModels] = useState([]);
   const [providers, setProviders] = useState([]);
   const [model, setModel] = useState("");
@@ -421,6 +423,7 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
   useEffect(() => {
     if (tab === "Documents") setDocumentsOpenedFor(project.id);
     if (tab === "WBS") setWbsOpenedFor(project.id);
+    if (tab === "Gantt") setGanttOpenedFor(project.id);
   }, [project.id, tab]);
 
   return (
@@ -486,7 +489,12 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
           />
         </div>
       )}
-      {tab !== "Documents" && tab !== "WBS" && (
+      {(tab === "Gantt" || ganttOpenedFor === project.id) && (
+        <div hidden={tab !== "Gantt"}>
+          <GanttTab key={project.id} api={api} projectId={project.id} canEdit={canDelete} />
+        </div>
+      )}
+      {tab !== "Documents" && tab !== "WBS" && tab !== "Gantt" && (
         <section className="panel workspace-placeholder">
           <h2>{tab}</h2>
           <p>This project module will be added in the next implementation phase.</p>

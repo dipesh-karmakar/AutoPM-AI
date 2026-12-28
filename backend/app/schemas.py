@@ -248,3 +248,44 @@ class WBSDraftOut(WBSDraftSummary):
     documents: list[WBSDocumentOut]
     sources: list[WBSSourceOut]
     items: list[WBSItem]
+
+
+class ScheduleDependency(BaseModel):
+    uid: int
+    task_id: int | None
+    name: str | None
+    type: str
+    lag: str | None
+    external: bool
+
+
+class ScheduleTask(BaseModel):
+    uid: int
+    task_id: int | None
+    parent_uid: int | None
+    name: str | None
+    wbs: str | None
+    start: str | None
+    finish: str | None
+    duration: str | None
+    predecessors: list[ScheduleDependency]
+    assignees: str | None
+    percent_complete: float | None
+    milestone: bool
+    summary: bool
+    total_slack: str | None
+    cost: float | None
+    priority: int | None
+
+
+class ProjectScheduleSummary(BaseModel):
+    id: str
+    project_id: str
+    import_filename: str
+    created_at: datetime
+    task_count: int
+
+
+class ProjectScheduleOut(ProjectScheduleSummary):
+    currency: str | None
+    tasks: list[ScheduleTask]

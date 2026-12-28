@@ -131,6 +131,17 @@ class WBSDraft(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class ProjectSchedule(Base):
+    __tablename__ = "project_schedules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_value)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    import_filename: Mapped[str] = mapped_column(String(255))
+    currency: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tasks: Mapped[list[dict]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_value)

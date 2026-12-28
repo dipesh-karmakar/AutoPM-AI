@@ -1818,3 +1818,65 @@ def test_wbs_project_xml_import_preserves_nested_tasks_and_rejects_dtd():
     response = client.post(path, headers=owner, files={"file": ("bad.xml", malicious)})
     assert response.status_code == 422 and "prohibited" in response.json()["detail"]
 
+
+def test_schedule_import_preserves_project_fields_and_is_project_scoped(monkeypatch):
+    from app.schedule_import_service import schedule_tasks
+    from app.wbs_import_service import read_project_file, start_jvm
+
+    xml = b'''<?xml version="1.0" encoding="UTF-8"?>
+    <Project xmlns="http://schemas.microsoft.com/project"><Name>Example</Name><CurrencyCode>USD</CurrencyCode><CurrencyDigits>2</CurrencyDigits><Tasks>
+    <Task><UID>0</UID><ID>0</ID><Name>Project</Name><OutlineLevel>0</OutlineLevel><Summary>1</Summary></Task>
+    <Task><UID>1</UID><ID>1</ID><Name>Phase</Name><OutlineLevel>1</OutlineLevel><Summary>1</Summary></Task>
+    <Task><UID>2</UID><ID>2</ID><Name>Build</Name><OutlineLevel>2</OutlineLevel><WBS>1.1</WBS>
+      <Start>2027-01-04T08:00:00</Start><Finish>2027-01-05T17:00:00</Finish><Duration>PT16H0M0S</Duration>
+      <PercentComplete>25</PercentComplete><Cost>120.00</Cost><Priority>750</Priority><TotalSlack>4800</TotalSlack></Task>
+    <Task><UID>3</UID><ID>3</ID><Name>Release</Name><OutlineLevel>2</OutlineLevel><Milestone>1</Milestone>
+      <Start>2027-01-06T08:00:00</Start><Finish>2027-01-06T08:00:00</Finish><Duration>PT0H0M0S</Duration>
+      <PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type></PredecessorLink></Task>
+    </Tasks><Resources><Resource><UID>1</UID><ID>1</ID><Name>Alice</Name></Resource></Resources>
+    <Assignments><Assignment><UID>1</UID><TaskUID>2</TaskUID><ResourceUID>1</ResourceUID></Assignment></Assignments>
+    </Project>'''
+    start_jvm()
+    parsed = read_project_file(BytesIO(xml), ".xml")
+    from java.lang import Double
+    next(task for task in parsed.getTasks() if int(task.getUniqueID()) == 2).setCost(Double(120.0))
+    tasks, currency = schedule_tasks(parsed)
+    root, build, release = tasks
+    assert root["summary"] and root["start"] is None and root["finish"] is None
+    assert build["uid"] == 2 and build["task_id"] == 2 and build["parent_uid"] == root["uid"]
+    assert build["start"].startswith("2027-01-04") and build["finish"].startswith("2027-01-05")
+    assert build["duration"] is not None and build["total_slack"] is not None
+    assert build["assignees"] == "Alice" and build["percent_complete"] == 25
+    assert build["cost"] == 120 and build["priority"] == 750
+    assert release["milestone"] and release["predecessors"][0]["uid"] == 2
+    assert release["predecessors"][0]["type"] == "FS"
+    assert currency == "USD"
+
+    monkeypatch.setattr("app.schedule_import_service.read_project_file", lambda file, extension: parsed)
+    owner = dev_headers("schedule-owner")
+    viewer = dev_headers("schedule-viewer")
+    project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Schedule project"}).json()["id"]
+    other_id = client.post("/api/v1/projects", headers=owner, json={"name": "Other schedule"}).json()["id"]
+    viewer_id = client.get("/api/v1/me", headers=viewer).json()["user"]["id"]
+    client.post(f"/api/v1/projects/{project_id}/memberships", headers=owner,
+                json={"user_id": viewer_id, "role": "viewer"})
+    path = f"/api/v1/projects/{project_id}/schedules"
+    upload = {"file": ("plan.mpp", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"synthetic")}
+    assert client.post(f"{path}/import", headers=viewer, files=upload).status_code == 403
+    response = client.post(f"{path}/import", headers=owner, files=upload)
+    assert response.status_code == 201, response.text
+    imported = response.json()
+    assert imported["tasks"] == tasks and imported["currency"] == "USD"
+    assert client.get(path, headers=viewer).json()[0]["task_count"] == 3
+    persisted = client.get(f"{path}/{imported['id']}", headers=viewer).json()
+    assert persisted["id"] == imported["id"] and persisted["tasks"] == imported["tasks"]
+    assert client.get(f"/api/v1/projects/{other_id}/schedules/{imported['id']}", headers=owner).status_code == 404
+    assert client.get(path, headers=dev_headers("schedule-outsider")).status_code == 403
+    second = client.post(f"{path}/import", headers=owner, files=upload)
+    assert second.status_code == 201 and second.json()["id"] != imported["id"]
+    assert client.post(f"{path}/import", headers=owner, files={"file": ("bad.mpp", b"bad")}).status_code == 422
+    assert client.post(f"{path}/import", headers=owner, files={"file": ("bad.xml", xml)}).status_code == 422
+    monkeypatch.setattr(settings, "max_document_size_mb", 0)
+    assert client.post(f"{path}/import", headers=owner, files=upload).status_code == 422
+    assert len(client.get(path, headers=owner).json()) == 2
+

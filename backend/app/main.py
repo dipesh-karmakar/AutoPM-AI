@@ -28,9 +28,10 @@ from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
 from app.knowledge_service import answer_sources, document_chunks, find_passages, generate_answer, standalone_question
-from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, User, WBSDraft
+from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, ProjectSchedule, User, WBSDraft
 from app.ollama_service import import_model, list_models
 from app.online_ai_service import PROVIDERS, OnlineAIError, online_models, provider_configs, provider_status, use_provider_configs
+from app.schedule_import_service import import_schedule
 from app.wbs_import_service import import_wbs
 from app.wbs_service import generate_wbs
 from app.schemas import (
@@ -46,6 +47,8 @@ from app.schemas import (
     ProjectCreate,
     ProjectAIProviderUpdate,
     ProjectOut,
+    ProjectScheduleOut,
+    ProjectScheduleSummary,
     ProjectUpdate,
     WBSDraftOut,
     WBSDraftSummary,
@@ -764,6 +767,69 @@ def import_wbs_draft(
     db.flush()
     detail = WBSDraftOut.model_validate(wbs_detail(draft, db))
     audit(db, identity, request, "wbs.import", draft.id, "success", user.organization_id, project_id)
+    return detail
+
+
+def schedule_summary(schedule):
+    return {
+        "id": schedule.id, "project_id": schedule.project_id, "import_filename": schedule.import_filename,
+        "created_at": schedule.created_at, "task_count": len(schedule.tasks),
+    }
+
+
+@app.get("/api/v1/projects/{project_id}/schedules", response_model=list[ProjectScheduleSummary])
+def list_schedules(project_id: str, db: Session = Depends(get_db), identity: Identity = Depends(get_identity)):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    schedules = db.query(ProjectSchedule).filter_by(project_id=project_id).order_by(
+        ProjectSchedule.created_at.desc(), ProjectSchedule.id.desc()
+    ).all()
+    return [schedule_summary(schedule) for schedule in schedules]
+
+
+@app.get("/api/v1/projects/{project_id}/schedules/{schedule_id}", response_model=ProjectScheduleOut)
+def read_schedule(
+    project_id: str, schedule_id: str, db: Session = Depends(get_db), identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    schedule = db.query(ProjectSchedule).filter_by(project_id=project_id, id=schedule_id).first()
+    if schedule is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {**schedule_summary(schedule), "currency": schedule.currency, "tasks": schedule.tasks}
+
+
+@app.post("/api/v1/projects/{project_id}/schedules/import", response_model=ProjectScheduleOut, status_code=201)
+def import_project_schedule(
+    project_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    filename = os.path.basename((file.filename or "").replace("\\", "/"))
+    try:
+        if not filename or len(filename) > 255:
+            raise ValueError("Choose a file with a name of at most 255 characters.")
+        file.file.seek(0, os.SEEK_END)
+        size = file.file.tell()
+        file.file.seek(0)
+        if size > settings.max_document_size_mb * 1024 * 1024:
+            raise ValueError(f"Project files must be {settings.max_document_size_mb} MB or smaller.")
+        tasks, currency = import_schedule(file.file, filename)
+    except ValueError as error:
+        audit(db, identity, request, "schedule.import", project_id, "failed", user.organization_id, project_id)
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    finally:
+        file.file.close()
+    db.expire_all()
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    schedule = ProjectSchedule(project_id=project_id, import_filename=filename, currency=currency, tasks=tasks)
+    db.add(schedule)
+    db.flush()
+    detail = ProjectScheduleOut.model_validate({
+        **schedule_summary(schedule), "currency": schedule.currency, "tasks": schedule.tasks,
+    })
+    audit(db, identity, request, "schedule.import", schedule.id, "success", user.organization_id, project_id)
     return detail
 
 

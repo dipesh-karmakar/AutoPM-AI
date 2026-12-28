@@ -268,3 +268,25 @@ can miss images, scanned pages and document content such as DOCX tables.
 Drafts retain generated work and document metadata even if a source document is
 deleted. Source passages are not stored in the draft; deleted or changed documents
 are marked unavailable. Deleting a document does not delete WBS drafts derived from it.
+
+## Gantt schedules
+
+Open a project's **Gantt** tab and import a native Microsoft Project `.mpp`
+file. Members, managers and admins can import; viewers can inspect saved
+schedules. Each import creates a separate, read-only schedule version and does
+not modify WBS drafts. The original file is not retained. The upload limit is
+`MAX_DOCUMENT_SIZE_MB` (20 MiB by default).
+
+The table displays task IDs, names, start and finish times, durations,
+predecessors and lag, resource assignments, percent complete, milestones,
+total slack, cost and priority when supplied by the file. Scroll the task table
+and timeline separately to see all columns and dates. The timeline displays
+summary and task bars, milestones and supported dependency arrows. Tasks with
+missing or invalid dates remain visible in the table without bars; external
+or unavailable dependencies may not have arrows.
+
+The chart uses calendar-day positions and approximate progress fills; it does
+not calculate working calendars, dependency lag, critical paths or a new
+schedule. Imported source values are shown without recalculation. A resource
+pool with no tasks cannot be displayed as a schedule. Previous WBS imports did
+not retain scheduling dates, so import the `.mpp` file again in **Gantt**.

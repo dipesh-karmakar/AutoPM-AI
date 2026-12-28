@@ -191,6 +191,45 @@ input[type="file"] { padding: 8px; }
 .wbs-editor select { background: #fff; }
 .wbs-editor > .delete-document { margin-top: 12px; }
 .wbs-add { margin-top: 12px; padding: 8px 11px; }
+.gantt-import, .gantt-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 18px 0; }
+.gantt-import label, .gantt-controls label { flex: 1 1 280px; margin: 0; }
+.gantt-import button { flex: 0 0 auto; }
+.gantt-controls label:last-child { flex: 0 1 180px; }
+.gantt-scroll { max-height: 65vh; overflow-y: auto; border: 1px solid #cbd9e8; border-radius: 8px; }
+.gantt-scroll:focus-visible, .gantt-grid-clip:focus-visible, .gantt-timeline-clip:focus-visible { outline: 3px solid #78aefe; outline-offset: -3px; }
+.gantt-panes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+.gantt-grid-clip, .gantt-timeline-clip { min-width: 0; overflow-x: auto; }
+.gantt-grid-clip { border-right: 2px solid #aebed0; }
+.gantt-grid { width: 1770px; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.gantt-grid th, .gantt-grid td { height: 38px; max-height: 38px; overflow: hidden; border-right: 1px solid #dfe7ef; border-bottom: 1px solid #dfe7ef; padding: 0 8px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.gantt-grid thead th { height: 56px; max-height: 56px; background: #e8f0fa; color: #355676; font-size: 11px; white-space: normal; }
+.gantt-grid th:nth-child(1) { width: 60px; }
+.gantt-grid th:nth-child(2) { width: 250px; }
+.gantt-grid th:nth-child(3), .gantt-grid th:nth-child(4) { width: 165px; }
+.gantt-grid th:nth-child(5), .gantt-grid th:nth-child(9), .gantt-grid th:nth-child(12) { width: 90px; }
+.gantt-grid th:nth-child(6), .gantt-grid th:nth-child(7) { width: 190px; }
+.gantt-grid th:nth-child(8), .gantt-grid th:nth-child(10), .gantt-grid th:nth-child(11) { width: 130px; }
+.gantt-grid thead th:first-child { position: sticky; left: 0; z-index: 2; }
+.gantt-grid tbody th { position: sticky; left: 0; z-index: 1; background: #fff; color: #526b87; font-weight: 600; }
+.gantt-grid tbody .gantt-summary-row th { background: #f0f5fc; }
+.gantt-summary-row { background: #f0f5fc; font-weight: 700; }
+.gantt-timeline { min-width: 100%; }
+.gantt-timeline-header { height: 56px; background: #e8f0fa; color: #355676; font-size: 11px; font-weight: 700; }
+.gantt-months, .gantt-weeks { display: flex; height: 28px; }
+.gantt-months > div, .gantt-weeks > div { flex: 0 0 auto; overflow: hidden; border-right: 1px solid #cbd9e8; border-bottom: 1px solid #cbd9e8; padding: 6px; white-space: nowrap; }
+.gantt-weeks { color: #607995; font-weight: 500; }
+.gantt-timeline-body { position: relative; background-image: repeating-linear-gradient(to right, transparent 0, transparent calc(100% - 1px), #e2eaf3 calc(100% - 1px), #e2eaf3 100%); }
+.gantt-timeline-row { position: absolute; left: 0; width: 100%; height: 38px; border-bottom: 1px solid #dfe7ef; }
+.gantt-timeline-row.gantt-summary-row { background: rgba(224, 235, 248, .45); }
+.gantt-links { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.gantt-links path { fill: none; stroke: #758da7; stroke-width: 1.3; }
+.gantt-links marker path { fill: #758da7; stroke: none; }
+.gantt-bar { position: absolute; height: 18px; border: 1px solid #3171bf; border-radius: 3px; background: #8eb6eb; overflow: hidden; }
+.gantt-bar > span { display: block; height: 100%; background: #3475c8; }
+.gantt-summary-bar { height: 12px; margin-top: 3px; border-color: #244b7f; background: #6a8fb9; }
+.gantt-summary-bar > span { background: #244b7f; }
+.gantt-milestone { position: absolute; width: 13px; height: 13px; background: #244b7f; transform: translate(-50%, -50%) rotate(45deg); }
+.gantt-no-timeline { min-width: 220px; padding: 20px; color: #718198; font-size: 13px; }
 .alert { background: #fff4f3; border: 1px solid #f2cecb; color: #9c3d38; border-radius: 8px; padding: 12px; margin: 12px 0; font-size: 13px; }
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
@@ -221,4 +260,6 @@ input[type="file"] { padding: 8px; }
   .document-row > span { display: none; }
   .wbs-version-row { grid-template-columns: 1fr; }
   .wbs-version-row .primary, .wbs-generate-button { width: 100%; max-width: none; }
+  .gantt-panes { grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr); min-width: 360px; }
+  .gantt-scroll { overflow-x: auto; }
 }
