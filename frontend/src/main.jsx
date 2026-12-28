@@ -142,7 +142,8 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
       return;
     }
     const online = model.startsWith("online/");
-    if (online && !window.confirm("Send this question, recent chat history and matching document passages to the selected online provider? Provider charges and data policies apply.")) return;
+    const destination = model.startsWith("online/openrouter/") ? "OpenRouter and its upstream model provider" : "the selected online provider";
+    if (online && !window.confirm(`Send this question, recent chat history and matching document passages to ${destination}? Provider charges and data policies apply.`)) return;
     setError("");
     setQuestion("");
     setMessages((current) => [...current, { question: text, model, status: "pending" }]);

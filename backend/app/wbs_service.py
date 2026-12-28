@@ -26,6 +26,7 @@ from app.models import Document
 BATCH_CHARACTERS = 4500
 ITEMS_PER_BATCH = 10
 ONLINE_BATCH_WORKERS = 3
+OPENROUTER_WBS_MAX_TOKENS = 8192
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -62,6 +63,7 @@ def source_documents(documents: list[Document]) -> tuple[list[dict], list[list[d
 
 def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Session) -> tuple[list[dict], list[dict], list[dict]]:
     started = time.monotonic()
+    openrouter = model.startswith("online/openrouter/")
     documents = [scope, *supporting]
     snapshots, document_parts = source_documents(documents)
     sources = {}
@@ -154,7 +156,8 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
             response = chat_completion(
                 system_prompt + (" The previous response was invalid. Use only the supplied IDs and nonblank names."
                                  if attempt else ""),
-                json.dumps(prompt, ensure_ascii=False), model, 2500, response_format,
+                json.dumps(prompt, ensure_ascii=False), model, OPENROUTER_WBS_MAX_TOKENS if openrouter else 2500,
+                response_format,
             )
             try:
                 result = SuggestedBatch.model_validate_json(response)
@@ -301,7 +304,8 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
         for attempt in range(2):
             response = chat_completion(
                 system_prompt + (" The previous response had invalid or cyclic references; correct them." if attempt else ""),
-                json.dumps({"work_packages": candidates}, ensure_ascii=False), model, 1800, response_format,
+                json.dumps({"work_packages": candidates}, ensure_ascii=False), model,
+                OPENROUTER_WBS_MAX_TOKENS if openrouter else 1800, response_format,
             )
             try:
                 result = json.loads(response)

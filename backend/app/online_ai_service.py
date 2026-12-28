@@ -18,7 +18,8 @@ PROVIDERS = {
     "openai": ("ChatGPT / OpenAI", "https://api.openai.com/v1/chat/completions"),
     "anthropic": ("Claude / Anthropic", "https://api.anthropic.com/v1/messages"),
     "gemini": ("Gemini / Google", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
-    "xai": ("Grok / xAI", "https://api.grok.com/v1/chat/completions"),
+    "mistral": ("Mistral AI", "https://api.mistral.ai/v1/chat/completions"),
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1/chat/completions"),
 }
 logger = logging.getLogger("uvicorn.error")
 
@@ -38,6 +39,51 @@ def incomplete_response(label: str, reason) -> OnlineAIError:
     }
     detail = messages.get(reason) if isinstance(reason, str) else None
     return OnlineAIError(f"{label} did not complete the response." + (f" {detail}" if detail else ""))
+
+
+def anthropic_bad_request_reason(response: httpx.Response) -> str:
+    fallback = "Anthropic rejected the request. Check API billing, model access, and request settings."
+    try:
+        body = response.json()
+    except ValueError:
+        return fallback
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return fallback
+    message = error.get("message")
+    message = message[:2048].lower() if isinstance(message, str) else ""
+    if error.get("type") == "billing_error" or "credit balance is too low" in message:
+        return "Anthropic reports an API billing or credit problem. Check the API account's billing and credits."
+    if "max_tokens" in message:
+        return "Anthropic rejected the output token setting. Check the selected model and request settings."
+    return fallback
+
+
+def openai_rate_limit_reason(response: httpx.Response) -> str:
+    fallback = "Check OpenAI API rate limits, usage limits, and billing."
+    try:
+        body = response.json()
+    except ValueError:
+        return fallback
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return fallback
+    messages = {
+        "credit_balance_exhausted": "The OpenAI API credit balance is exhausted. Check API billing.",
+        "organization_usage_limit_exceeded": "The OpenAI organization has reached its API usage limit.",
+        "organization_spend_limit_exceeded": "The OpenAI organization has reached its API spending limit.",
+        "project_spend_limit_exceeded": "The OpenAI API project has reached its spending limit.",
+        "api_key_spend_limit_exceeded": "The OpenAI API key has reached its spending limit.",
+        "rate_limit_exceeded": "OpenAI's request or token rate limit was reached. Wait before retrying.",
+        "slow_down": "OpenAI is throttling request bursts. Wait before retrying.",
+        "rate_limit_error": "OpenAI's request or token rate limit was reached. Wait before retrying.",
+        "insufficient_quota": "OpenAI reports an API quota or billing limit. Check API billing and usage limits.",
+    }
+    code = error.get("code")
+    if isinstance(code, str) and code in messages:
+        return messages[code]
+    error_type = error.get("type")
+    return messages.get(error_type, fallback) if isinstance(error_type, str) else fallback
 
 
 _active_configs = contextvars.ContextVar("online_provider_configs", default=None)
@@ -135,8 +181,18 @@ def online_completion(system_prompt: str, content: str, model: str, max_tokens: 
     finally:
         logger.info("%s request %s after %.2fs", label, outcome, time.monotonic() - started)
     if response.status_code >= 400:
-        if response.status_code in (401, 403):
+        if provider == "anthropic" and response.status_code == 400:
+            reason = anthropic_bad_request_reason(response)
+        elif provider == "mistral" and response.status_code == 402:
+            reason = "Check your Mistral organization billing, API credits, plan, and spending limits."
+        elif provider == "openrouter" and response.status_code == 402:
+            reason = "Check your OpenRouter credits and API key spending limit."
+        elif provider == "openrouter" and response.status_code == 404:
+            reason = "Check the OpenRouter model ID and its availability to your account."
+        elif response.status_code in (401, 403):
             reason = "Check the API key and model access."
+        elif provider == "openai" and response.status_code == 429:
+            reason = openai_rate_limit_reason(response)
         elif response.status_code == 429:
             reason = "Check the provider's rate limits and billing."
         elif response.status_code == 503:

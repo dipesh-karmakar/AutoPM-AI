@@ -188,7 +188,8 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
     event.preventDefault();
     if (!discardChanges()) return;
     const online = model.startsWith("online/");
-    if (online && !window.confirm("Send the selected scope and relevant supporting document content to the selected online provider? Provider charges and data policies apply.")) return;
+    const destination = model.startsWith("online/openrouter/") ? "OpenRouter and its upstream model provider" : "the selected online provider";
+    if (online && !window.confirm(`Send the selected scope and relevant supporting document content to ${destination}? Provider charges and data policies apply.`)) return;
     setError("");
     setNotice("");
     setGenerating(true);

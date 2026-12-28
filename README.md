@@ -73,6 +73,14 @@ and runtime overhead also use memory. Its initial load can take several minutes,
 especially on a hard disk; the app waits up to 10 minutes for a model response.
 Refresh the model selector after downloading.
 
+The local Ollama service enables Flash Attention and an 8-bit (`q8_0`) KV cache
+by default. This can reduce cache memory use, but may affect output quality or
+speed, and support varies by model and hardware. It does not change model weight
+quantization or online providers. To use the full-precision cache, set
+`OLLAMA_KV_CACHE_TYPE=f16` in `.env`; set `OLLAMA_FLASH_ATTENTION=0` to disable
+Flash Attention as well. After changing either setting, recreate Ollama with
+`docker compose --profile ai up -d ollama`; this interrupts active local requests.
+
 Ollama is available on the host at http://localhost:11434. The Compose port
 mapping also exposes it on other host interfaces; Ollama's API is unauthenticated,
 so restrict network access with a firewall if needed.
@@ -137,15 +145,37 @@ production-ready.
 ### Optional online AI
 
 The project model panel supports ChatGPT/OpenAI, Claude/Anthropic, Gemini/Google,
-and Grok/xAI for document questions and WBS generation. Each needs its own API
+Mistral AI, and OpenRouter for document questions and WBS generation. Each needs its own API
 account, API key and model access; a consumer chat subscription does not
 necessarily include API access. API use may incur charges.
+Claude API billing and credits are separate from a Claude chat subscription.
+OpenAI API billing and limits are also separate from ChatGPT subscriptions.
 
 In **Documents** or **WBS**, open **AI model → Online provider setup**. A project
 admin can select a provider, enter its model ID and API key, then save. Project
 members can use the configured model; the key is never displayed again. Leave
 the key blank when editing an existing project configuration to keep it, or
 remove the project key using the button.
+
+For Mistral AI, create a key in [Mistral Studio](https://console.mistral.ai/api-keys)
+and select **Mistral AI** in the provider setup. The default model ID is
+`mistral-small-latest`; choose a chat model with JSON output support and check
+your account's model access and pricing. A Mistral HTTP 402 indicates an
+organization billing issue; check [billing and credits](https://admin.mistral.ai/organization/billing),
+your plan and spending limits.
+
+For OpenRouter, create an API key in [OpenRouter](https://openrouter.ai/settings/keys)
+and enter the full model ID from its [model catalog](https://openrouter.ai/models),
+for example `google/gemini-3.5-flash-lite`. Choose a model that supports JSON
+output; availability, pricing, and rate limits vary. No model is selected by
+default. OpenRouter routes project content to an upstream model provider, whose
+data practices also apply. Review OpenRouter's privacy settings and the model
+provider's policies before sending project data.
+
+Direct Grok/xAI integration is no longer listed. Existing Grok WBS drafts remain
+available, and any old project xAI credentials remain in the database until an
+admin removes them through the project provider DELETE API. Old `XAI_API_KEY`
+and `XAI_MODEL` entries in `.env` are no longer used.
 
 **Development only:** project keys are stored **unencrypted in the database**,
 including its backups. Anyone with database access can read them. Development
@@ -172,6 +202,9 @@ processing or charge for it.
 In the app, online WBS generation processes up to three scope batches concurrently. This can
 reduce waiting time but may increase provider rate-limit errors, and workstream
 grouping can differ from sequential generation. All scope text is still processed.
+OpenRouter WBS requests allow up to 8,192 output tokens per scope or dependency
+batch, including any reasoning tokens counted by the model. The higher limit
+can increase processing time and charges and does not guarantee completion.
 Backend logs record provider request durations and WBS phase timings and counts,
 but not the request content or API keys.
 

@@ -24,11 +24,13 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr = SecretStr("")
     anthropic_api_key: SecretStr = SecretStr("")
     gemini_api_key: SecretStr = SecretStr("")
-    xai_api_key: SecretStr = SecretStr("")
+    mistral_api_key: SecretStr = SecretStr("")
+    openrouter_api_key: SecretStr = SecretStr("")
     openai_model: str = "gpt-6-luna"
     anthropic_model: str = "claude-haiku-5-5"
     gemini_model: str = "gemini-helium"
-    xai_model: str = "grok-4.20-0309-non-reasoning"
+    mistral_model: str = "mistral-small-latest"
+    openrouter_model: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

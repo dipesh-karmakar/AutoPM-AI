@@ -133,6 +133,8 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
         <summary>Online provider setup</summary>
         <p className="hint">Project keys are stored unencrypted in the database, shared with project members, and intended for development only. Use a trusted local connection. Provider charges and data policies apply; document search still uses local Ollama embeddings.</p>
         {providers.map((provider) => <p className="hint" key={provider.id}>{provider.label}: {provider.configured ? `Configured (${provider.source === "project" ? "project" : "server-wide"})` : "Not configured"}</p>)}
+        {selectedProvider?.id === "openrouter" && <p className="hint">OpenRouter sends content to an upstream model provider. Choose a model that supports JSON output in the <a href="https://openrouter.ai/models" target="_blank" rel="noreferrer">model catalog</a> and enter its full ID, for example <code>google/gemini-3.5-flash-lite</code>.</p>}
+        {selectedProvider?.id === "mistral" && <p className="hint">Create an API key in <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noreferrer">Mistral AI</a> and choose a chat model that supports JSON output. Model access and pricing depend on your account.</p>}
         {canImport && providers.some((provider) => provider.editable) ? (
           <form onSubmit={saveProvider}>
             <div className="import-fields">
