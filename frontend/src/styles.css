@@ -180,6 +180,12 @@ input[type="file"] { padding: 8px; }
 .chat-input-row textarea::placeholder { color: #95a3b3; }
 .chat-input-row .primary { width: auto; min-width: 86px; }
 .chat-footnote { margin: 9px 0 0; color: #718198; font-size: 11px; line-height: 1.5; }
+.agent-toolbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.agent-select { display: flex; flex-direction: column; gap: 5px; margin: 0; }
+.agent-actions { margin-top: 16px; display: grid; gap: 10px; max-height: 360px; overflow-y: auto; }
+.agent-actions h3 { font-size: 14px; margin: 0; }
+.agent-buttons { display: flex; gap: 8px; margin-top: 10px; }
+.agent-buttons .primary { width: auto; }
 .answer-details article .hint { margin: 0; }
 .answer-details { margin-top: 12px; border: 1px solid #e6edf6; border-radius: 9px; }
 .answer-details summary { padding: 13px 15px; color: #346397; font-size: 13px; font-weight: 700; cursor: pointer; }
@@ -278,6 +284,28 @@ input[type="file"] { padding: 8px; }
 .gantt-milestone { position: absolute; width: 13px; height: 13px; background: #244b7f; transform: translate(-50%, -50%) rotate(45deg); }
 .gantt-no-timeline { min-width: 220px; padding: 20px; color: #718198; font-size: 13px; }
 .alert { background: #fff4f3; border: 1px solid #f2cecb; color: #9c3d38; border-radius: 8px; padding: 12px; margin: 12px 0; font-size: 13px; }
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+.login-card { width: min(380px, 100%); }
+.login-card, .login-card label, .settings, .settings form, .settings label { display: grid; gap: 8px; }
+.settings { gap: 16px; max-width: 640px; }
+.token-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; font-size: 13px; }
+.jira-page { display: grid; gap: 16px; min-width: 0; }
+.jira-page > * { min-width: 0; }
+.jira-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.jira-heading .primary { width: auto; margin: 0; }
+.metrics.jira-metrics { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); margin: 0; }
+.metrics.jira-metrics article { min-height: 0; padding: 0; }
+.jira-metrics button { display: grid; gap: 12px; padding: 18px; border: 2px solid transparent; border-radius: 12px; background: transparent; text-align: left; }
+.jira-metrics button:hover, .jira-metrics button.selected { border-color: #8fb4ee; background: #f2f7ff; }
+.jira-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 16px; }
+.jira-bars { max-height: 220px; overflow-y: auto; }
+.jira-table { width: 100%; min-width: 750px; border-collapse: collapse; font-size: 12px; }
+.jira-table th, .jira-table td { padding: 10px; border-bottom: 1px solid #dce5ef; text-align: left; vertical-align: top; }
+.jira-table th { position: sticky; top: 0; background: #e8f0fa; color: #355676; }
+.jira-status { padding: 3px 8px; border-radius: 10px; background: #fdf1dc; white-space: nowrap; }
+.jira-status.indeterminate { background: #e2ebfc; }
+.jira-status.done { background: #dcf4ee; }
+.jira-overdue { color: #b3263a; font-weight: 700; }
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
   aside { padding: 14px 20px; }

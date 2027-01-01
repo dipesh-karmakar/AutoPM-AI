@@ -168,36 +168,46 @@ def abort_parallel(operation, event):
 
 
 def post(url, **kwargs):
-    operation = _current_operation.get()
-    if operation is None:
+    if _current_operation.get() is None:
         return httpx.post(url, **kwargs)
-    abort_event = _parallel_abort.get()
 
     async def request():
-        operation.check()
         async with httpx.AsyncClient(
             timeout=kwargs.pop("timeout", None), trust_env=kwargs.pop("trust_env", True)
         ) as client:
-            loop = asyncio.get_running_loop()
-            with operation.lock:
+            return await client.post(url, **kwargs)
+
+    return run_cancellable(request)
+
+
+def run_cancellable(make_request):
+    """Run a coroutine that the active operation's Stop button can cancel."""
+    operation = _current_operation.get()
+    if operation is None:
+        return asyncio.run(make_request())
+    abort_event = _parallel_abort.get()
+
+    async def request():
+        loop = asyncio.get_running_loop()
+        with operation.lock:
+            operation.check()
+            if abort_event is not None and abort_event.is_set():
+                raise ParallelRequestAborted()
+            task = asyncio.create_task(make_request())
+            cancel_request = lambda: loop.call_soon_threadsafe(task.cancel)
+            operation.cancel_http.add(cancel_request)
+        try:
+            try:
+                response = await task
+            except asyncio.CancelledError as error:
                 operation.check()
                 if abort_event is not None and abort_event.is_set():
-                    raise ParallelRequestAborted()
-                task = asyncio.create_task(client.post(url, **kwargs))
-                cancel_request = lambda: loop.call_soon_threadsafe(task.cancel)
-                operation.cancel_http.add(cancel_request)
-            try:
-                try:
-                    response = await task
-                except asyncio.CancelledError as error:
-                    operation.check()
-                    if abort_event is not None and abort_event.is_set():
-                        raise ParallelRequestAborted() from error
-                    raise error
-                operation.check()
-                return response
-            finally:
-                with operation.lock:
-                    operation.cancel_http.discard(cancel_request)
+                    raise ParallelRequestAborted() from error
+                raise error
+            operation.check()
+            return response
+        finally:
+            with operation.lock:
+                operation.cancel_http.discard(cancel_request)
 
     return asyncio.run(request())

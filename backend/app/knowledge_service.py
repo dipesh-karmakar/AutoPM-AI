@@ -17,6 +17,10 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai_chain import (
+    PassageRetriever, ProjectDocumentLoader, ProjectEmbeddings, ProjectTextSplitter, local_chat_model, run_chat,
+    run_local_chat,
+)
 from app.ai_operations import check_cancelled, post
 from app.config import settings
 from app.document_service import extract_pdf_pages
@@ -141,30 +145,40 @@ def split_long_section(text: str) -> list[str]:
     return parts
 
 
+def split_page(page_text: str) -> list[str]:
+    check_cancelled()
+    chunks = []
+    current = []
+    current_length = 0
+    for section, is_heading in text_sections(page_text):
+        for part in split_long_section(section):
+            length = len(part) + (2 if current else 0)
+            if current and (is_heading or current_length + length > CHUNK_SIZE):
+                chunks.append("\n\n".join(current))
+                current, current_length = [], 0
+                length = len(part)
+            current.append(part)
+            current_length += length
+            is_heading = False
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
 def document_chunks(document: Document) -> list[dict]:
     check_cancelled()
-    if os.path.splitext(document.original_name)[1].lower() == ".pdf":
-        pages = extract_pdf_pages(document.stored_name)
-    else:
-        pages = [(None, document.extracted_text or "")]
-    chunks = []
-    for page_number, page_text in pages:
-        check_cancelled()
-        current = []
-        current_length = 0
-        for section, is_heading in text_sections(page_text):
-            for part in split_long_section(section):
-                length = len(part) + (2 if current else 0)
-                if current and (is_heading or current_length + length > CHUNK_SIZE):
-                    chunks.append({"text": "\n\n".join(current), "page_number": page_number})
-                    current, current_length = [], 0
-                    length = len(part)
-                current.append(part)
-                current_length += length
-                is_heading = False
-        if current:
-            chunks.append({"text": "\n\n".join(current), "page_number": page_number})
-    return chunks
+
+    def pages():
+        if os.path.splitext(document.original_name)[1].lower() == ".pdf":
+            return extract_pdf_pages(document.stored_name)
+        return [(None, document.extracted_text or "")]
+
+    parts = ProjectTextSplitter(split_page).split_documents(ProjectDocumentLoader(pages).load())
+    return [{"text": part.page_content, "page_number": part.metadata["page_number"]} for part in parts]
+
+
+def project_embeddings() -> ProjectEmbeddings:
+    return ProjectEmbeddings(lambda texts, purpose: embed_texts(texts, purpose))
 
 
 def cached_chunks(db: Session, document: Document, digest: str) -> list[dict]:
@@ -182,7 +196,7 @@ def cached_chunks(db: Session, document: Document, digest: str) -> list[dict]:
         return index.chunks
 
     chunks = document_chunks(document)
-    embeddings = embed_texts([chunk["text"] for chunk in chunks], "document")
+    embeddings = project_embeddings().embed_documents([chunk["text"] for chunk in chunks])
     for chunk, embedding in zip(chunks, embeddings):
         chunk["embedding"] = embedding
 
@@ -208,7 +222,8 @@ def cached_chunks(db: Session, document: Document, digest: str) -> list[dict]:
 
 
 def find_passages(question: str, documents: list[Document], db: Session) -> list[Passage]:
-    return find_passages_many([question], documents, db)[0]
+    retriever = PassageRetriever(search=lambda query: find_passages_many([query], documents, db)[0])
+    return [Passage(**item.metadata) for item in retriever.invoke(question)]
 
 
 def find_passages_many(questions: list[str], documents: list[Document], db: Session) -> list[list[Passage]]:
@@ -233,7 +248,7 @@ def find_passages_many(questions: list[str], documents: list[Document], db: Sess
     for start in range(0, len(questions), EMBED_BATCH_SIZE):
         check_cancelled()
         batch = questions[start:start + EMBED_BATCH_SIZE]
-        queries = embed_texts(batch, "query")
+        queries = project_embeddings().embed_queries(batch)
         for question, query in zip(batch, queries, strict=True):
             check_cancelled()
             results.append(rank_passages(question, corpus, query, average_length))
@@ -319,31 +334,13 @@ def chat_completion(
     system_prompt: str, content: str, model: str | None, max_tokens: int, response_format: dict | None = None
 ) -> str:
     if model and model.startswith("online/"):
-        return online_completion(system_prompt, content, model, max_tokens, response_format)
-    payload = {
-        "model": model or settings.ollama_model,
-        "stream": False,
-        "think": False,
-        "options": {"temperature": 0, "num_ctx": 8192, "num_predict": max_tokens},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": content},
-        ],
-    }
-    if response_format is not None:
-        payload["format"] = response_format
-    response = post(
-        f"{OLLAMA_URL}/api/chat",
-        json=payload,
-        timeout=httpx.Timeout(600, connect=10),
-        trust_env=False,
-    )
-    response.raise_for_status()
-    result = response.json()
-    if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
-        raise ValueError("Ollama returned an invalid response")
-    answer = result["message"].get("content", "")
-    if not isinstance(answer, str) or not answer.strip():
+        return run_chat(
+            lambda system, user: online_completion(system, user, model, max_tokens, response_format),
+            system_prompt, content,
+        )
+    chat_model = local_chat_model(model or settings.ollama_model, max_tokens, response_format)
+    answer = run_local_chat(chat_model, system_prompt, content)
+    if not answer.strip():
         raise ValueError("Ollama returned an empty answer")
     return answer.strip()
 

@@ -27,7 +27,8 @@ services:
     build: ./backend
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://autopm:change-me@postgres:5432/autopm}
-      DEV_AUTH: ${DEV_AUTH:-true}
+      DEV_AUTH: ${DEV_AUTH:-false}
+      LANGSMITH_TRACING: "false"
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
       OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
@@ -55,6 +56,15 @@ services:
       postgres:
         condition: service_healthy
 
+  mcp:
+    build: ./mcp_server
+    environment:
+      AUTOPM_API_URL: http://backend:8000
+    ports:
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      - backend
+
   frontend:
     build: ./frontend
     environment:
@@ -73,6 +83,8 @@ services:
     environment:
       OLLAMA_FLASH_ATTENTION: ${OLLAMA_FLASH_ATTENTION:-1}
       OLLAMA_KV_CACHE_TYPE: ${OLLAMA_KV_CACHE_TYPE:-q8_0}
+      # Cold loads from a hard disk are slow, so keep the model in memory between requests.
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
     volumes:
       - ${OLLAMA_MODELS_DIR:-./ollama/models}:/root/.ollama/models
     ports:

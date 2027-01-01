@@ -29,7 +29,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects/${projectId}/models/providers/${providerId}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json", "X-Dev-User": "demo-project-manager" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ model: providerModel.trim(), api_key: providerKey || null }),
       });
       const data = await response.json();
@@ -51,7 +51,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
     setSavingProvider(true);
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects/${projectId}/models/providers/${providerId}`, {
-        method: "DELETE", headers: { "X-Dev-User": "demo-project-manager" },
+        method: "DELETE", headers: authHeaders(),
       });
       if (!response.ok) {
         const data = await response.json();
@@ -90,7 +90,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
     try {
       const response = await fetch(`${apiUrl}/api/v1/projects/${projectId}/models/import`, {
         method: "POST",
-        headers: { "X-Dev-User": "demo-project-manager" },
+        headers: authHeaders(),
         body: formData,
       });
       const data = await response.json();

@@ -31,6 +31,30 @@ class UserOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255, pattern=r"^[^@\s]+@[^@\s]+$")
+    password: SecretStr = Field(max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def lower_email(cls, value: str) -> str:
+        return value.lower()
+
+
+class SetupRequest(LoginRequest):
+    password: SecretStr = Field(min_length=10, max_length=128)
+    display_name: str = Field(min_length=1, max_length=200)
+
+
+class AccountCreate(SetupRequest):
+    project_id: str | None = None
+    role: str = Field(default="viewer", pattern="^(viewer|member|manager|admin)$")
+
+
+class ApiTokenCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=2, max_length=200)
     customer: str | None = Field(default=None, max_length=200)
@@ -131,6 +155,43 @@ class KnowledgeAnswer(BaseModel):
     answer: str
     sources: list[KnowledgeSource]
     citation_status: Literal["cited", "uncited", "invalid", "no_matches", "unsupported"]
+
+
+class ChatTurnOut(BaseModel):
+    question: str
+    answer: str
+    sources: list[KnowledgeSource]
+    citation_status: str
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
+
+class AgentMessage(BaseModel):
+    message: str = Field(min_length=2, max_length=4000)
+    model: str = Field(min_length=1, max_length=200)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    allow_external: bool = False
+
+
+class AgentActionOut(BaseModel):
+    id: str
+    tool: str
+    summary: str
+    status: str
+    result: str | None
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
+
+class AgentReply(BaseModel):
+    answer: str
+    actions: list[AgentActionOut]
+
+
+class JiraConnectionSave(BaseModel):
+    site_url: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255, pattern=r"^[^@\s]+@[^@\s]+$")
+    api_token: SecretStr | None = Field(default=None, max_length=1000)
 
 
 class AIOperationCreate(BaseModel):

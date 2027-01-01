@@ -11,6 +11,9 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import asdict
+from io import BytesIO
+from typing import Literal
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -18,17 +21,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from pypdf.errors import PdfReadError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.datastructures import Headers
 
+from app import jira, local_auth
 from app.access import ensure_user, require_project_role
+from app.agent import project_tools, run_agent
 from app.ai_operations import (
     OperationCancelled, OperationError, activate, begin, cancel, finish_cancelled, register, release,
 )
 from app.auth import Identity, get_identity
+from app.chat_graph import answer_with_graph
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
 from app.knowledge_service import answer_sources, document_chunks, find_passages, generate_answer, standalone_question
-from app.models import AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, ProjectSchedule, User, WBSDraft
+from app.memory import ProjectChatHistory, forget_document
+from app.models import AgentAction, AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, ProjectSchedule, User, WBSDraft
 from app.ollama_service import import_model, list_models
 from app.online_ai_service import PROVIDERS, OnlineAIError, online_models, provider_configs, provider_status, use_provider_configs
 from app.schedule_import_service import import_schedule
@@ -37,6 +45,10 @@ from app.wbs_service import generate_wbs
 from app.schemas import (
     AuditOut,
     AIOperationCreate,
+    AgentActionOut,
+    AgentMessage,
+    AgentReply,
+    ChatTurnOut,
     MembershipCreate,
     MembershipOut,
     OrganizationCreate,
@@ -64,6 +76,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="AutoPM AI", version="0.1.0", lifespan=lifespan)
+app.include_router(local_auth.router)
+app.include_router(jira.router)
 logger = logging.getLogger(__name__)
 app.add_middleware(
     CORSMiddleware,
@@ -446,6 +460,7 @@ def delete_document(
         )
     )
     db.query(DocumentSemanticIndex).filter(DocumentSemanticIndex.document_id == document.id).delete()
+    forget_document(db, project_id, document.id)
     db.delete(document)
     db.commit()
 
@@ -529,14 +544,14 @@ def answer_project_question_with_operation(project_id, payload, request, db, ide
         if payload.model:
             validate_ai_model(payload.model, payload.allow_external)
         history = [turn.model_dump() for turn in payload.history]
-        search_question = standalone_question(payload.question, history, payload.model)
-        passages = find_passages(search_question, documents, db)
-        if not passages:
-            answer = "No relevant document passages were found. Try different terms or check the uploaded documents."
-            sources, citation_status = [], "no_matches"
-        else:
-            result = generate_answer(search_question, passages, payload.model)
-            answer, sources, citation_status = answer_sources(result, passages)
+        answer, sources, citation_status = answer_with_graph(
+            payload.question, history,
+            rewrite=lambda question, turns: standalone_question(question, turns, payload.model),
+            retrieve=lambda question: find_passages(question, documents, db),
+            generate=lambda question, passages: answer_sources(
+                generate_answer(question, passages, payload.model), passages
+            ),
+        )
     except (OSError, PdfReadError) as error:
         operation.check()
         logger.warning("Could not read a project document for semantic indexing: %s", type(error).__name__)
@@ -565,8 +580,159 @@ def answer_project_question_with_operation(project_id, payload, request, db, ide
         ) from error
 
     with operation.commit_guard():
+        ProjectChatHistory(db, user.id, project_id, "documents").add_turn(
+            payload.question, answer, [asdict(source) for source in sources], citation_status
+        )
         audit(db, identity, request, "knowledge.answer", project_id, "success", user.organization_id, project_id)
     return {"answer": answer, "sources": sources, "citation_status": citation_status}
+
+
+@app.get("/api/v1/projects/{project_id}/chat/{kind}", response_model=list[ChatTurnOut])
+def read_chat_history(
+    project_id: str,
+    kind: Literal["documents", "agent"],
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    return ProjectChatHistory(db, user.id, project_id, kind).turns()
+
+
+@app.delete("/api/v1/projects/{project_id}/chat/{kind}", status_code=204)
+def clear_chat_history(
+    project_id: str,
+    kind: Literal["documents", "agent"],
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    ProjectChatHistory(db, user.id, project_id, kind).clear()
+    db.commit()
+
+
+@app.post("/api/v1/projects/{project_id}/agent/messages", response_model=AgentReply)
+def ask_agent(
+    project_id: str,
+    payload: AgentMessage,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, membership = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    user_id, organization_id, role = user.id, user.organization_id, membership.role
+    operation = start_ai_operation(payload.operation_id, project_id, identity, payload.model)
+    proposals = []
+    try:
+        with use_provider_configs(provider_configs(db, project_id)), activate(operation) if payload.operation_id else nullcontext():
+            validate_ai_model(payload.model, payload.allow_external)
+            history = ProjectChatHistory(db, user_id, project_id, "agent")
+            answer = run_agent(payload.message, history.messages, payload.model,
+                               project_tools(db, project_id, role, proposals))
+            with operation.commit_guard():
+                history.add_turn(payload.message, answer, [], "agent")
+                actions = [AgentAction(user_id=user_id, project_id=project_id, **proposal) for proposal in proposals]
+                db.add_all(actions)
+                audit(db, identity, request, "agent.message", project_id, "success", organization_id, project_id)
+            return {"answer": answer, "actions": actions}
+    except OperationCancelled as error:
+        db.rollback()
+        detail = finish_cancelled(operation)
+        audit(db, identity, request, "agent.message", project_id, "cancelled", organization_id, project_id)
+        raise HTTPException(status_code=409, detail=detail) from error
+    except (httpx.HTTPError, OSError, PdfReadError, ValueError) as error:
+        operation.check()
+        db.rollback()
+        logger.warning("Agent request failed: %s", type(error).__name__)
+        audit(db, identity, request, "agent.message", project_id, "failed", organization_id, project_id)
+        detail = str(error) if isinstance(error, ValueError) else "Local AI is unavailable or timed out. Check Ollama."
+        raise HTTPException(status_code=503, detail=detail) from error
+    finally:
+        release(operation)
+
+
+@app.get("/api/v1/projects/{project_id}/agent/actions", response_model=list[AgentActionOut])
+def list_agent_actions(
+    project_id: str,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    return db.query(AgentAction).filter_by(project_id=project_id, user_id=user.id).order_by(
+        AgentAction.created_at.desc()
+    ).limit(20).all()
+
+
+def claim_agent_action(db, project_id, action_id, identity, status):
+    """Moves a pending action to `status` atomically, so it cannot run twice."""
+    user, _ = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    claimed = db.query(AgentAction).filter_by(
+        id=action_id, project_id=project_id, user_id=user.id, status="pending"
+    ).update({"status": status})
+    db.commit()
+    if not claimed:
+        raise HTTPException(status_code=409, detail="This action is no longer waiting for approval.")
+    return user, db.get(AgentAction, action_id)
+
+
+def execute_agent_action(action, project_id, request, db, identity):
+    """Uses the normal endpoints, so their role checks, validation and audit apply."""
+    arguments = action.arguments
+    if action.tool == "update_project":
+        update_project(project_id, ProjectUpdate(**arguments), request, db, identity)
+        return "Project updated."
+    if action.tool == "add_document":
+        upload = UploadFile(BytesIO(arguments["content"].encode("utf-8")), filename=f"{arguments['title']}.md",
+                            headers=Headers({"content-type": "text/markdown"}))
+        upload_document(project_id, request, upload, db, identity)
+        return "Document added."
+    draft = get_wbs_draft(db, project_id, arguments["draft_id"])
+    items = [dict(item) for item in draft.items]
+    item = next((item for item in items if item["id"] == arguments["item_id"]), None)
+    if item is None or any(item.get(key) != value for key, value in arguments["before"].items()):
+        raise HTTPException(status_code=409, detail="This WBS item changed since the proposal. Ask again.")
+    item.update(arguments["changes"])
+    update_wbs_draft(project_id, draft.id, WBSSave(revision=draft.revision, items=items), request, db, identity)
+    return "WBS item updated."
+
+
+@app.post("/api/v1/projects/{project_id}/agent/actions/{action_id}/approve", response_model=AgentActionOut)
+def approve_agent_action(
+    project_id: str,
+    action_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, action = claim_agent_action(db, project_id, action_id, identity, "executing")
+    organization_id = user.organization_id
+    try:
+        result = execute_agent_action(action, project_id, request, db, identity)
+    except Exception as error:
+        db.rollback()
+        action.status = "failed"
+        action.result = str(error.detail) if isinstance(error, HTTPException) else "The change could not be made."
+        db.commit()
+        audit(db, identity, request, "agent.action.approve", action_id, "failed", organization_id, project_id)
+        if isinstance(error, HTTPException):
+            raise
+        logger.exception("Agent action %s failed", action_id)
+        raise HTTPException(status_code=500, detail=action.result) from error
+    action.status, action.result = "approved", result
+    audit(db, identity, request, "agent.action.approve", action_id, "success", organization_id, project_id)
+    return action
+
+
+@app.post("/api/v1/projects/{project_id}/agent/actions/{action_id}/reject", response_model=AgentActionOut)
+def reject_agent_action(
+    project_id: str,
+    action_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, action = claim_agent_action(db, project_id, action_id, identity, "rejected")
+    audit(db, identity, request, "agent.action.reject", action_id, "success", user.organization_id, project_id)
+    return action
 
 
 def wbs_summary(draft: WBSDraft) -> dict:
@@ -898,8 +1064,8 @@ def update_project_ai_provider(
     identity: Identity = Depends(get_identity),
 ):
     user, _ = require_project_role(project_id, {"admin"}, db, identity)
-    if not settings.dev_auth:
-        raise HTTPException(status_code=403, detail="In-app key storage is available only in development mode.")
+    if not (settings.dev_auth or settings.local_auth):
+        raise HTTPException(status_code=403, detail="In-app key storage is not available with single sign-on.")
     if provider not in PROVIDERS:
         raise HTTPException(status_code=404, detail="Unknown AI provider")
     entry = db.get(ProjectAIProvider, (project_id, provider))

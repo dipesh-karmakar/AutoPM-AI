@@ -31,11 +31,57 @@ Earlier development databases may have been created automatically without Alembi
 history. Verify their schema and establish the matching baseline before upgrading;
 do not blindly stamp an existing database.
 
+## Sign-in
+
+With `DEV_AUTH=false` (the default) and no `OIDC_JWKS_URL`, the application asks for
+an email and password. The first visit creates the administrator, who takes over
+the existing development projects, so do this before anyone else can reach the
+application. The administrator adds other users under **Settings**. Set
+`DEV_AUTH=true` to restore the development identity header.
+
+The application is served over plain HTTP; use it only on a trusted machine and
+network, and change the default PostgreSQL password.
+
+## MCP server
+
+The `mcp` container serves MCP (streamable HTTP) at `http://localhost:8001/mcp`,
+reachable only from this machine. Create a token under **Settings → MCP tokens**
+and configure your MCP client to send `Authorization: Bearer apm_...`. Tools can
+list, create and update projects, list, search and add text documents, read and
+save WBS drafts, and read schedules, limited by your project roles. There are no
+delete tools. Content returned to an MCP client may be sent to that client's AI
+provider.
+
+## LangChain and LangGraph
+
+- **Models, documents, retrieval:** local chat uses LangChain `ChatOllama`; prompts, embeddings,
+  document loading, splitting and retrieval use LangChain components (`backend/app/ai_chain.py`).
+  Online providers keep their own request code, wrapped in a LangChain chat model.
+- **Graphs:** document questions (`chat_graph.py`), WBS generation (`wbs_graph.py`) and the agent
+  (`agent.py`) run as LangGraph graphs.
+- **Memory:** chat history is saved per user and project (`memory.py`). Deleting a document removes
+  saved answers that may repeat its text.
+- **Agent:** open **AI Assistant** to ask about a project. The agent can propose project, document
+  and WBS changes; nothing changes until you press **Approve**, and your project role still applies.
+  Local models need tool support (qwen and mistral).
+
+LangSmith tracing is disabled.
+
+## Jira tickets
+
+In **Settings → Jira connection**, enter your Jira Cloud site URL, email and a
+classic API token (without scopes). Open **Jira** and press **Refresh** to load
+ticket status, charts and a searchable list. Access is read-only, each user sees
+only their own tickets, and up to 2000 recently updated tickets are kept.
+
+The token is stored encrypted; its key (`jira.key`) is kept in the document storage
+volume. Jira needs password sign-in to be enabled.
+
 ## First development step
 
 The application currently provides:
 
-- Development identity header
+- Password sign-in and personal API tokens
 - Organization and user setup
 - Project creation and listing
 - Project membership roles
@@ -80,6 +126,11 @@ quantization or online providers. To use the full-precision cache, set
 `OLLAMA_KV_CACHE_TYPE=f16` in `.env`; set `OLLAMA_FLASH_ATTENTION=0` to disable
 Flash Attention as well. After changing either setting, recreate Ollama with
 `docker compose --profile ai up -d ollama`; this interrupts active local requests.
+
+The first request to a model loads it from disk, which can take more than a minute
+from a hard disk; pressing **Stop** then cancels the load. Models stay loaded for
+30 minutes of inactivity (`OLLAMA_KEEP_ALIVE`). Keeping `OLLAMA_MODELS_DIR` on an
+SSD with a Linux filesystem makes loading much faster.
 
 Ollama is available on the host at http://localhost:11434. The Compose port
 mapping also exposes it on other host interfaces; Ollama's API is unauthenticated,
@@ -139,7 +190,7 @@ Other formats do not have reliable page references and are labelled accordingly.
 OCR is not available, so image-only pages cannot be searched. Semantic retrieval,
 follow-up interpretation, answers and citations can be wrong or miss relevant
 information. Draft documents are included and labelled; check the passages before
-relying on an answer. Development authentication and document handling are not
+relying on an answer. Authentication and document handling are not
 production-ready.
 
 ### Optional online AI
@@ -177,12 +228,11 @@ available, and any old project xAI credentials remain in the database until an
 admin removes them through the project provider DELETE API. Old `XAI_API_KEY`
 and `XAI_MODEL` entries in `.env` are no longer used.
 
-**Development only:** project keys are stored **unencrypted in the database**,
-including its backups. Anyone with database access can read them. Development
-authentication trusts a user-supplied identity and is not secure against other
-users; use only on a trusted local machine and network. Do not use this key
+**Local use only:** project keys are stored **unencrypted in the database**,
+including its backups. Anyone with database access can read them. Use only on a
+trusted local machine and network. Do not use this key
 storage for production or sensitive credentials. In-app key storage is disabled
-when development authentication is disabled. A production deployment needs a
+when OIDC sign-in is used. A production deployment needs a
 proper secrets manager, authenticated authorization and HTTPS.
 
 Existing server-wide keys in `.env` remain supported and are available across

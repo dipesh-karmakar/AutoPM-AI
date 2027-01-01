@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from types import SimpleNamespace
@@ -463,38 +464,63 @@ def test_uncited_answer_does_not_claim_all_retrieved_passages_are_sources(tmp_pa
     assert response.json()["citation_status"] == "unsupported"
 
 
+@contextmanager
+def fake_ollama(monkeypatch, content, inspect):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            inspect(self.path, body)
+            reply = json.dumps({"model": body["model"], "message": {"role": "assistant", "content": content},
+                                "done": True, "done_reason": "stop"}).encode() + b"\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr("app.ai_chain.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_local_model_request_does_not_use_environment_proxies(monkeypatch):
     passages = [Passage("1", "scope.pdf", "1", "DRAFT", "eCall supports emergency calls.", 3, 0.9)]
+    requests = []
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "")
+    content = json.dumps({"answerable": True, "answer": "Emergency calls. [1]", "citations": [1]})
+    with fake_ollama(monkeypatch, content, lambda path, body: requests.append((path, body))):
+        assert generate_answer("eCall", passages) == GeneratedAnswer("Emergency calls. [1]", True, [1])
 
-    def fake_post(url, **kwargs):
-        assert url == "http://ollama:11434/api/chat"
-        assert kwargs["trust_env"] is False
-        assert "eCall supports emergency calls." in kwargs["json"]["messages"][1]["content"]
-        assert "PDF page 3" in kwargs["json"]["messages"][1]["content"]
-        assert "Internet search is not available" in kwargs["json"]["messages"][0]["content"]
-        assert "conversation" not in kwargs["json"]["messages"][1]["content"]
-        assert kwargs["json"]["format"]["properties"]["answerable"]["type"] == "boolean"
-        assert kwargs["json"]["think"] is False
-        assert kwargs["timeout"].read == 600
-        assert kwargs["timeout"].connect == 10
-        content = json.dumps({"answerable": True, "answer": "Emergency calls. [1]", "citations": [1]})
-        return httpx.Response(200, json={"message": {"content": content}},
-                              request=httpx.Request("POST", url))
-
-    monkeypatch.setattr("app.knowledge_service.httpx.post", fake_post)
-    assert generate_answer("eCall", passages) == GeneratedAnswer("Emergency calls. [1]", True, [1])
+    (path, body), = requests
+    assert path == "/api/chat"
+    assert "eCall supports emergency calls." in body["messages"][1]["content"]
+    assert "PDF page 3" in body["messages"][1]["content"]
+    assert "Internet search is not available" in body["messages"][0]["content"]
+    assert "conversation" not in body["messages"][1]["content"]
+    assert body["format"]["properties"]["answerable"]["type"] == "boolean"
+    assert body["think"] is False
 
 
 def test_followup_model_request_disables_thinking(monkeypatch):
-    def fake_post(url, **kwargs):
-        assert kwargs["json"]["model"] == "qwen3:8b"
-        assert kwargs["json"]["think"] is False
-        return httpx.Response(200, json={"message": {"content": "What triggers eCall?"}},
-                              request=httpx.Request("POST", url))
-
-    monkeypatch.setattr("app.knowledge_service.httpx.post", fake_post)
+    requests = []
     history = [{"question": "What is eCall?", "answer": "An emergency call system."}]
-    assert standalone_question("What triggers it?", history, "qwen3:8b") == "What triggers eCall?"
+    with fake_ollama(monkeypatch, "What triggers eCall?", lambda path, body: requests.append(body)):
+        assert standalone_question("What triggers it?", history, "qwen3:8b") == "What triggers eCall?"
+    assert requests[0]["model"] == "qwen3:8b"
+    assert requests[0]["think"] is False
 
 
 def test_followup_retrieves_pdf_page_and_uses_recent_history(tmp_path, monkeypatch):
@@ -932,6 +958,7 @@ def test_project_provider_keys_disabled_outside_development(monkeypatch):
     assert client.put(path, headers=owner, json={"model": "test", "api_key": "synthetic"}).status_code == 200
     app.dependency_overrides[get_identity] = lambda: Identity("provider-mode-owner", "Test", None)
     monkeypatch.setattr(settings, "dev_auth", False)
+    monkeypatch.setattr(settings, "oidc_jwks_url", "https://sso.example/jwks")
     monkeypatch.setattr(settings, "openai_api_key", SecretStr(""))
     monkeypatch.setattr("app.main.list_models", lambda: [])
     try:
@@ -1580,7 +1607,7 @@ def test_stop_interrupts_inflight_wbs_and_does_not_save(tmp_path, monkeypatch):
     try:
         monkeypatch.setattr(settings, "document_storage", str(tmp_path))
         monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one"}])
-        monkeypatch.setattr("app.knowledge_service.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr("app.ai_chain.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
         unloaded = []
         monkeypatch.setattr("app.ai_operations.unload_model", unloaded.append)
         owner = dev_headers("stop-wbs-owner")
@@ -1879,4 +1906,44 @@ def test_schedule_import_preserves_project_fields_and_is_project_scoped(monkeypa
     monkeypatch.setattr(settings, "max_document_size_mb", 0)
     assert client.post(f"{path}/import", headers=owner, files=upload).status_code == 422
     assert len(client.get(path, headers=owner).json()) == 2
+
+
+def test_local_login_claims_data_and_enforces_roles(monkeypatch):
+    legacy = dev_headers("demo-project-manager")
+    project_id = client.post("/api/v1/projects", headers=legacy, json={"name": "Legacy project"}).json()["id"]
+    monkeypatch.setattr(settings, "dev_auth", False)
+    monkeypatch.setattr(settings, "oidc_jwks_url", "")
+
+    def bearer(email, password="long-password"):
+        token = client.post("/api/v1/auth/login", json={"email": email, "password": password}).json()["token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    assert client.get("/api/v1/projects", headers=legacy).status_code == 401
+    assert client.get("/api/v1/auth/status").json() == {"mode": "local", "setup_required": True}
+    admin = {"email": "Admin@example.com", "password": "long-password", "display_name": "Admin"}
+    assert client.post("/api/v1/auth/setup", json=admin).status_code == 201
+    assert client.post("/api/v1/auth/setup", json=admin).status_code == 409
+
+    session = bearer("admin@example.com")
+    assert project_id in [item["id"] for item in client.get("/api/v1/projects", headers=session).json()]
+    viewer = {"email": "viewer@example.com", "password": "long-password", "display_name": "Viewer",
+              "project_id": project_id, "role": "viewer"}
+    assert client.post("/api/v1/auth/users", headers=session, json=viewer).status_code == 201
+
+    viewer_session = bearer("viewer@example.com")
+    other = {**viewer, "email": "other@example.com"}
+    assert client.post("/api/v1/auth/users", headers=viewer_session, json=other).status_code == 403
+    token = client.post("/api/v1/auth/tokens", headers=viewer_session, json={"name": "mcp"}).json()
+    api_token = {"Authorization": f"Bearer {token['token']}"}
+    path = f"/api/v1/projects/{project_id}"
+    assert client.get(path, headers=api_token).status_code == 200
+    assert client.patch(path, headers=api_token, json={"name": "Changed"}).status_code == 403
+    assert client.post("/api/v1/auth/tokens", headers=api_token, json={"name": "more"}).status_code == 403
+    assert client.delete(f"/api/v1/auth/tokens/{token['id']}", headers=viewer_session).status_code == 204
+    assert client.get(path, headers=api_token).status_code == 401
+    assert client.post("/api/v1/auth/logout", headers=viewer_session).status_code == 204
+    assert client.get(path, headers=viewer_session).status_code == 401
+
+    wrong = {"email": "viewer@example.com", "password": "wrong-password"}
+    assert [client.post("/api/v1/auth/login", json=wrong).status_code for _ in range(6)] == [401] * 5 + [429]
 

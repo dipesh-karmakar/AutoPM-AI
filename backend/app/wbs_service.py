@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.ai_operations import abort_parallel, check_cancelled, parallel_abort, parallel_operation
 from app.knowledge_service import EMBED_BATCH_SIZE, Passage, chat_completion, document_chunks, find_passages, find_passages_many
 from app.models import Document
+from app.wbs_graph import run_wbs_graph
 
 
 BATCH_CHARACTERS = 4500
@@ -222,7 +223,8 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
                 if len(suggestion.description) > len(item["description"]):
                     item["description"] = suggestion.description.strip()
 
-    for start in range(0, len(batches), EMBED_BATCH_SIZE):
+    def extract_scope(state):
+        start = state["start"]
         check_cancelled()
         group = batches[start:start + EMBED_BATCH_SIZE]
         matches = (
@@ -265,20 +267,28 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
                 process(batch, passages, result)
                 logger.info("WBS scope batches completed: %d/%d; work packages: %d",
                             start + wave_start + offset, len(batches), len(work))
-    if not work:
-        raise ValueError("No work packages were found in the selected scope document")
-    items = []
-    for group in groups.values():
-        items.append(group)
-        items.extend(item for item in work.values() if item["parent_id"] == group["id"])
-    packages = [item for item in items if item["parent_id"] is not None]
-    group_names = {group["id"]: group["title"] for group in groups.values()}
-    logger.info("WBS scope processing finished in %.2fs; work packages: %d", time.monotonic() - started, len(packages))
-    for start in range(0, len(packages), 20):
+        return {"start": start + EMBED_BATCH_SIZE}
+
+    def assemble(state):
+        if not work:
+            raise ValueError("No work packages were found in the selected scope document")
+        items = []
+        for group in groups.values():
+            items.append(group)
+            items.extend(item for item in work.values() if item["parent_id"] == group["id"])
+        packages = [item for item in items if item["parent_id"] is not None]
+        logger.info("WBS scope processing finished in %.2fs; work packages: %d",
+                    time.monotonic() - started, len(packages))
+        return {"items": items, "packages": packages, "dependency_start": 0}
+
+    def link_dependencies(state):
+        start, packages = state["dependency_start"], state["packages"]
+        next_batch = {"dependency_start": start + 20}
+        group_names = {group["id"]: group["title"] for group in groups.values()}
         check_cancelled()
         batch = packages[start:start + 20]
         if len(batch) < 2:
-            continue
+            return next_batch
         candidates = [
             {"id": index, "workstream": group_names[item["parent_id"]], "title": item["title"]}
             for index, item in enumerate(batch, start=1)
@@ -334,6 +344,11 @@ def generate_wbs(scope: Document, supporting: list[Document], model: str, db: Se
                 f'{group_names[batch[number - 1]["parent_id"]]} / {batch[number - 1]["title"]}'
                 for number in result[f"item_{index}"]
             ]
+        return next_batch
+
+    items = run_wbs_graph(
+        extract_scope, assemble, link_dependencies, batch_count=len(batches), embed_batch_size=EMBED_BATCH_SIZE
+    )
     used = {source_id for item in items for source_id in item["source_ids"]}
     logger.info("WBS generation finished in %.2fs", time.monotonic() - started)
     return snapshots, [source for source_id, source in sources.items() if source_id in used], items

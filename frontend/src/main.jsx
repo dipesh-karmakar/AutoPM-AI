@@ -14,7 +14,10 @@ import WbsTab from "./WbsTab";
 import GanttTab from "./GanttTab";
 import ProjectOverview from "./ProjectOverview";
 import ModelPanel from "./ModelPanel";
+import AgentPanel from "./AgentPanel";
+import JiraPage from "./JiraPage";
 import useAiOperation from "./useAiOperation";
+import { AuthGate, Settings, authHeaders, signOutIfExpired } from "./auth";
 import "./styles.css";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -24,11 +27,12 @@ async function api(path, options = {}) {
     ...options,
     headers: {
       ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      "X-Dev-User": "demo-project-manager",
+      ...authHeaders(),
       ...options.headers,
     },
   });
   if (!response.ok) {
+    signOutIfExpired(response);
     const detail = (await response.json()).detail;
     throw new Error(Array.isArray(detail) ? detail.map((item) => item.msg).join("; ") : detail || "Request failed");
   }
@@ -122,6 +126,16 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     if (conversation) conversation.scrollTop = conversation.scrollHeight;
   }, [messages.length]);
 
+  function loadHistory() {
+    const requestId = answerRequest.current;
+    api(`/api/v1/projects/${projectId}/chat/documents`).then((turns) => {
+      if (requestId !== answerRequest.current) return;
+      setMessages((current) => (current.length ? current : turns.map((turn) => ({ ...turn, status: "complete" }))));
+    }).catch((err) => setError(err.message));
+  }
+
+  useEffect(loadHistory, []);
+
   useEffect(() => {
     if (previousDocuments.current === documentKey) return;
     previousDocuments.current = documentKey;
@@ -131,10 +145,20 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
     if (pending) {
       setQuestion((current) => current || pending.question);
       setError("Documents changed while answering. Please resend your question.");
-    } else if (messages.length) {
-      setError("Documents changed. The previous chat was cleared.");
     }
+    loadHistory();
   }, [documentKey]);
+
+  async function clearChat() {
+    try {
+      await api(`/api/v1/projects/${projectId}/chat/documents`, { method: "DELETE" });
+      answerRequest.current += 1;
+      setMessages([]);
+      setError("");
+    } catch (err) {
+      setError(err.message);
+    }
+  }
 
   async function askQuestion(event) {
     event.preventDefault();
@@ -193,7 +217,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
           <p className="eyebrow">AI ASSISTANT</p>
           <h2 id="knowledge-heading">Ask about project documents</h2>
         </div>
-        <button className="secondary chat-clear" type="button" disabled={!messages.length || asking} onClick={() => { setMessages([]); setError(""); }}>Clear chat</button>
+        <button className="secondary chat-clear" type="button" disabled={!messages.length || asking} onClick={clearChat}>Clear chat</button>
       </div>
       <p className="hint chat-disclaimer">Answers use matching project passages. Verify sources, especially drafts. Internet search is not connected; generated links are unverified.</p>
       <div className="chat-conversation" role="log" aria-label="Document question conversation" aria-live="polite" tabIndex={0} ref={conversationRef}>
@@ -246,7 +270,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
                         <details className="answer-details">
                           <summary>AI model thought</summary>
                           <div className="answer-details-content" role="region" aria-label="AI model thought" tabIndex={0}>
-                            <p>Model thought traces are not available in this app. The answer was generated using {message.model} and semantically matched document passages.</p>
+                            <p>Model thought traces are not available in this app. The answer was generated using {message.model || "the selected model"} and semantically matched document passages.</p>
                           </div>
                         </details>
                       </>
@@ -283,7 +307,7 @@ function KnowledgePanel({ projectId, documentKey, canImport, uploadPanel, docume
           ) : <button className="primary" type="submit" disabled={!model || modelsLoading}>Send</button>}
         </div>
         {error && <p className="alert" role="alert">{error}</p>}
-        <p className="chat-footnote">The last 3 exchanges are used for follow-up questions while this chat is open. Enter to send; Shift+Enter for a new line.</p>
+        <p className="chat-footnote">Your chat is saved for this project; the last 3 exchanges are used for follow-up questions. Enter to send; Shift+Enter for a new line.</p>
       </form>
     </section>
     </div>
@@ -599,10 +623,11 @@ function App() {
     try {
       const response = await fetch(`${API_URL}/api/v1/projects/${selectedProject.id}/documents`, {
         method: "POST",
-        headers: { "X-Dev-User": "demo-project-manager" },
+        headers: authHeaders(),
         body: formData,
       });
       if (!response.ok) {
+        signOutIfExpired(response);
         throw new Error((await response.json()).detail || "Upload failed");
       }
       searchRequest.current += 1;
@@ -683,8 +708,10 @@ function App() {
           <button className={activePage === "Command Centre" ? "active" : ""} onClick={() => navigate("Command Centre")}>Command Centre</button>
           <button className={activePage === "Projects" ? "active" : ""} onClick={() => navigate("Projects")}>Projects</button>
           <button className={activePage === "AI Assistant" ? "active" : ""} onClick={() => navigate("AI Assistant")}>AI Assistant</button>
+          <button className={activePage === "Jira" ? "active" : ""} onClick={() => navigate("Jira")}>Jira</button>
+          <button className={activePage === "Settings" ? "active" : ""} onClick={() => navigate("Settings")}>Settings</button>
         </nav>
-        <div className="profile"><span className="avatar">D</span><div><strong>{me?.user?.display_name || "Loading..."}</strong><small>Development workspace</small></div></div>
+        <div className="profile"><span className="avatar">{me?.user?.display_name?.[0]?.toUpperCase() || "D"}</span><div><strong>{me?.user?.display_name || "Loading..."}</strong><small>Development workspace</small></div></div>
       </aside>
       <main>
         {error && <div className="alert">{error}</div>}
@@ -731,15 +758,14 @@ function App() {
             setWbsDirty={setWbsDirty}
           />
         )}
-        {activePage === "AI Assistant" && (
-          <section className="panel workspace-placeholder">
-            <h1>AI Assistant</h1>
-            <p>This module will be available in a future phase.</p>
-          </section>
-        )}
+        {activePage === "Settings" && <Settings apiUrl={API_URL} projects={projects.filter((project) =>
+          me?.projects?.find((item) => item.id === project.id)?.role === "admin"
+        )} />}
+        {activePage === "AI Assistant" && <AgentPanel api={api} projects={projects} onChanged={load} />}
+        {activePage === "Jira" && <JiraPage api={api} openSettings={() => navigate("Settings")} />}
       </main>
     </div>
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+createRoot(document.getElementById("root")).render(<AuthGate apiUrl={API_URL}><App /></AuthGate>);

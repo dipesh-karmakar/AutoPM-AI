@@ -98,11 +98,16 @@ def provider_configs(db=None, project_id=None) -> dict:
         }
         for provider in PROVIDERS
     }
-    if db is not None and project_id is not None and settings.dev_auth:
+    if db is not None and project_id is not None and (settings.dev_auth or settings.local_auth):
         for item in db.query(ProjectAIProvider).filter_by(project_id=project_id).all():
             if item.provider in configs:
                 configs[item.provider] = {"key": item.api_key, "model": item.model, "source": "project"}
     return configs
+
+
+def configs_in_use() -> dict:
+    configs = _active_configs.get()
+    return provider_configs() if configs is None else configs
 
 
 @contextmanager
@@ -132,7 +137,7 @@ def provider_status(configs) -> list[dict]:
     return [{"id": provider, "label": label, "configured": bool(configs[provider]["key"] and configs[provider]["model"]),
              "model": configs[provider]["model"],
              "source": configs[provider]["source"] if configs[provider]["key"] else None,
-             "editable": settings.dev_auth}
+             "editable": settings.dev_auth or settings.local_auth}
             for provider, (label, _) in PROVIDERS.items()]
 
 

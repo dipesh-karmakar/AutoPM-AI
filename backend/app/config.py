@@ -34,5 +34,9 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    @property
+    def local_auth(self) -> bool:
+        return not self.dev_auth and not self.oidc_jwks_url
+
 
 settings = Settings()
