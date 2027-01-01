@@ -85,7 +85,7 @@ to Jira until a signed-in user approves the proposal. Created tickets are labell
 `autopm`; a ticket with the same summary is not created twice.
 Creation status is restored when you return to the Jira tab. If the backend
 restarts during creation, check Jira and the creation history before retrying.
-Jira and Risk tables show total counts and scroll after approximately six rows.
+Jira and Risk tables show total counts and use numbered pages of six rows.
 
 The token is stored encrypted; its key (`jira.key`) is kept in the document storage
 volume. Jira needs password sign-in to be enabled.
@@ -294,9 +294,13 @@ Provider data handling and billing policies apply. Local Ollama embeddings are
 still required for document chat and supporting-document search. Stopping an
 online request closes the app's connection, but the provider may continue
 processing or charge for it.
-**Save MS Project file** on the WBS page downloads the saved draft as Project XML
-with draft dates (Monday–Friday, effort or 1 day, no AI); import it on the
-Schedule page, which accepts `.mpp` and `.xml`.
+**Send to Schedule** on the WBS page adds the saved draft as a new schedule
+version with draft dates (Monday–Friday, effort or 1 day, no AI). Jira links made
+on an earlier schedule version are not carried over. **Save MS Project file**
+downloads the same Project XML instead.
+
+The project **Overview** shows the workflow (documents → WBS → schedule → Jira
+tickets → risks), marks completed steps and offers the next one.
 
 Generated WBS drafts are structured as Epic → Story → Task, and the WBS table
 labels each row. Imported files keep their own outline and are labelled by level.

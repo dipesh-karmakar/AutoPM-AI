@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import ScheduleInsights, { STATUSES, scheduleCounts, taskStatus } from "./ScheduleInsights";
+import WorkflowSteps from "./WorkflowSteps";
 
-export default function ProjectOverview({ api, project, documents, openSchedule }) {
+export default function ProjectOverview({ api, project, documents, openTab }) {
   const [schedule, setSchedule] = useState(null);
   const [filter, setFilter] = useState("all");
   const [loading, setLoading] = useState(true);
@@ -32,14 +33,7 @@ export default function ProjectOverview({ api, project, documents, openSchedule 
 
   return (
     <div className="overview">
-      <section className="overview-hero">
-        <div>
-          <p className="overview-kicker">PROJECT PULSE</p>
-          <h2>See the whole picture.</h2>
-          <p>Your project documents and latest imported schedule, together in one place.</p>
-        </div>
-        <button type="button" className="overview-hero-action" onClick={openSchedule}>Explore schedule <span aria-hidden="true">→</span></button>
-      </section>
+      <WorkflowSteps api={api} projectId={project.id} documents={documents} openTab={openTab} />
       {error && <p className="alert" role="alert">Could not load schedule: {error}</p>}
       <section className="overview-metrics" aria-label="Project snapshot">
         <article><span>Schedule tasks</span><strong>{loading || error ? "—" : schedule ? total : "—"}</strong><small>Excludes summary rows</small></article>
@@ -51,7 +45,7 @@ export default function ProjectOverview({ api, project, documents, openSchedule 
         <section className="panel overview-panel">
           <div className="overview-card-heading"><div><p className="eyebrow">SCHEDULE HEALTH</p><h2>Task progress</h2></div><span className="overview-chip">LATEST IMPORT</span></div>
           {loading ? <p className="hint">Loading schedule...</p> : error ? <p className="hint">Schedule data is unavailable.</p> : !schedule ? (
-            <div className="overview-empty"><strong>No schedule yet</strong><p>Import an MPP file to explore task progress and milestones.</p><button type="button" className="secondary" onClick={openSchedule}>Go to Schedule</button></div>
+            <div className="overview-empty"><strong>No schedule yet</strong><p>Import an MPP file to explore task progress and milestones.</p><button type="button" className="secondary" onClick={() => openTab("Schedule")}>Go to Schedule</button></div>
           ) : <>
             <p className="hint">Select a status to explore tasks. Summary rows are excluded.</p>
             <ScheduleInsights tasks={tasks} selected={filter} onSelect={setFilter} />

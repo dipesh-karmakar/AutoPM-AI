@@ -93,7 +93,7 @@ function WbsItemEditor({ item, number, depth, type, sources, parentOptions, impo
   );
 }
 
-export default function WbsTab({ api, projectId, documents, canEdit, model, modelsLoading, renderModelPanel, setWorkspaceDirty }) {
+export default function WbsTab({ api, projectId, documents, canEdit, model, modelsLoading, renderModelPanel, setWorkspaceDirty, onScheduleSent }) {
   const aiOperation = useAiOperation(api, projectId);
   const [scopeId, setScopeId] = useState("");
   const [supportIds, setSupportIds] = useState([]);
@@ -111,19 +111,41 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
   const readyDocuments = documents.filter((document) => document.status === "READY");
   const documentKey = JSON.stringify(readyDocuments.map((document) => document.id).sort());
   const base = `/api/v1/projects/${projectId}/wbs/drafts`;
-  const busy = loading || generating || saving || importing;
+  const [sending, setSending] = useState(false);
+  const busy = loading || generating || saving || importing || sending;
   const [startDate, setStartDate] = useState(() => new Date().toLocaleDateString("en-CA"));
+
+  const projectFile = () => api(`${base}/${draft.id}/project-xml?start=${startDate}`);
+
+  async function sendToSchedule() {
+    const schedules = `/api/v1/projects/${projectId}/schedules`;
+    setError("");
+    setNotice("");
+    setSending(true);
+    try {
+      if ((await api(schedules)).length && !window.confirm("Add this WBS as the new latest schedule version? Jira links made on the current schedule are not carried over.")) return;
+      const file = await projectFile();
+      const body = new FormData();
+      body.append("file", new Blob([file.content], { type: "application/xml" }), file.filename);
+      await api(`${schedules}/import`, { method: "POST", body });
+      onScheduleSent();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setSending(false);
+    }
+  }
 
   async function saveProjectFile() {
     setError("");
     try {
-      const file = await api(`${base}/${draft.id}/project-xml?start=${startDate}`);
+      const file = await projectFile();
       const link = document.createElement("a");
       link.href = URL.createObjectURL(new Blob([file.content], { type: "application/xml" }));
       link.download = file.filename;
       link.click();
       URL.revokeObjectURL(link.href);
-      setNotice(`Saved ${file.filename}. Import it on the Schedule page.`);
+      setNotice(`Saved ${file.filename}.`);
     } catch (failure) {
       setError(failure.message);
     }
@@ -430,6 +452,7 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
               </label>
               {canEdit && <button className="primary" type="button" disabled={!dirty || busy || draft.items.length === 0} onClick={save}>{saving ? "Saving..." : "Save changes"}</button>}
               <label>Schedule start<input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} /></label>
+              {canEdit && <button className="primary" type="button" disabled={dirty || busy || !startDate || draft.items.length === 0} onClick={sendToSchedule}>{sending ? "Sending..." : "Send to Schedule"}</button>}
               <button className="secondary" type="button" disabled={dirty || busy || !startDate || draft.items.length === 0} onClick={saveProjectFile}>Save MS Project file</button>
             </div>
             {dirty && <p className="hint" role="status">Unsaved changes</p>}

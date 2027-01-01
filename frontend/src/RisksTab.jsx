@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import Paged from "./Paged";
 import RiskAnalysis from "./RiskAnalysis";
 
 const EMPTY = { title: "", severity: "medium", evidence: "", owner: "", mitigation: "", status: "open", area: "", issue_key: null };
@@ -212,14 +213,14 @@ export default function RisksTab({ api, projectId, role, model, modelsLoading, r
         ? <p className="hint">Showing {shownSignals.length} of {data.signals.length} signals</p>
         : <p className="hint">Connect, link and refresh Jira to see signals.</p>}
       {!shownSignals.length ? data.connected && data.project_key && data.fetched_at
-        ? <p className="hint">No signals match these filters.</p> : null : <div className="wbs-table-wrap" role="region" aria-label="Ticket signals" tabIndex={0}>
+        ? <p className="hint">No signals match these filters.</p> : null : <Paged key={`${signalFilter}|${JSON.stringify(filters)}`} rows={shownSignals} label="Ticket signals">{(page) => <div className="wbs-table-wrap" role="region" aria-label="Ticket signals" tabIndex={0}>
         <table className="jira-table"><thead><tr><th>Ticket</th><th>Signal</th><th>Severity</th><th>Owner</th><th>Area</th><th>Evidence</th>{canEdit && <th>Action</th>}</tr></thead>
-          <tbody>{shownSignals.map((item) => <tr key={item.id}>
+          <tbody>{page.map((item) => <tr key={item.id}>
             <td>{item.issue_key} · {item.title}</td><td>{item.kind}</td><td>{item.severity}</td>
             <td>{item.owner || "Unassigned"}</td><td>{item.area}</td><td>{item.evidence}</td>
             {canEdit && <td><button className="secondary" type="button" onClick={() => openForm({ ...EMPTY, ...item })}>Add risk</button></td>}
           </tr>)}</tbody></table>
-      </div>}
+      </div>}</Paged>}
     </section>
     <section className="panel">
       <h2>Plan vs actual</h2>
@@ -241,9 +242,9 @@ export default function RisksTab({ api, projectId, role, model, modelsLoading, r
             <button className="secondary" type="button" disabled={busy} onClick={() => setLinking(null)}>Cancel</button>
           </div>
         </div>}
-        {!comparisons.length ? <p className="hint">No schedule tasks match this selection.</p> : <div className="wbs-table-wrap" role="region" aria-label="Schedule comparisons" tabIndex={0}>
+        {!comparisons.length ? <p className="hint">No schedule tasks match this selection.</p> : <Paged key={comparisonFilter} rows={comparisons} label="Schedule comparisons">{(page) => <div className="wbs-table-wrap" role="region" aria-label="Schedule comparisons" tabIndex={0}>
           <table className="jira-table"><thead><tr><th>Task</th><th>Area</th><th>Scheduled finish</th><th>Jira</th><th>Jira status</th><th>Comparison</th>{canEdit && <th>Link ticket</th>}</tr></thead>
-            <tbody>{comparisons.map((row) => <tr key={row.uid}>
+            <tbody>{page.map((row) => <tr key={row.uid}>
               <td>{row.name}{row.milestone ? " · Milestone" : ""}</td><td>{row.area || "—"}</td>
               <td>{row.finish?.slice(0, 10) || "Unknown"}</td><td>{row.issue_key || "Unlinked"}</td>
               <td>{row.jira_status || "Unknown"}</td><td>{STATES[row.state]}</td>
@@ -253,7 +254,7 @@ export default function RisksTab({ api, projectId, role, model, modelsLoading, r
                   setSelectedIssue(data.issues.some((issue) => issue.key === row.issue_key) ? row.issue_key : "");
                 }}>{row.issue_key ? "Change" : "Link"}</button></td>}
             </tr>)}</tbody></table>
-        </div>}
+        </div>}</Paged>}
         <p className="hint">Tickets created from this schedule link automatically. Existing tickets can be linked manually. WBS tickets link after you export that WBS and import its Project XML into Schedule.</p>
       </>}
     </section>
@@ -277,14 +278,14 @@ export default function RisksTab({ api, projectId, role, model, modelsLoading, r
         <div className="agent-buttons"><button className="primary" disabled={busy}>Save risk</button>
           <button className="secondary" type="button" disabled={busy} onClick={() => setForm(null)}>Cancel</button></div>
       </form>}
-      {!register.length ? <p className="hint">No registered risks match these filters.</p> : <div className="wbs-table-wrap" role="region" aria-label="Risk register" tabIndex={0}>
+      {!register.length ? <p className="hint">No registered risks match these filters.</p> : <Paged key={JSON.stringify(filters)} rows={register} label="Risk register">{(page) => <div className="wbs-table-wrap" role="region" aria-label="Risk register" tabIndex={0}>
         <table className="jira-table"><thead><tr><th>Risk</th><th>Severity</th><th>Status</th><th>Owner</th><th>Area</th><th>Evidence</th><th>Mitigation</th>{canEdit && <th>Action</th>}</tr></thead>
-          <tbody>{register.map((item) => <tr key={item.id}><td>{item.title}{item.issue_key && ` · ${item.issue_key}`}</td>
+          <tbody>{page.map((item) => <tr key={item.id}><td>{item.title}{item.issue_key && ` · ${item.issue_key}`}</td>
             <td>{item.severity}</td><td>{item.status}</td><td>{item.owner || "Unassigned"}</td><td>{item.area || "—"}</td>
             <td>{item.evidence || "—"}</td><td>{item.mitigation || "—"}</td>
             {canEdit && <td><button className="secondary" type="button" onClick={() => openForm(item, item.id)}>Edit</button></td>}
           </tr>)}</tbody></table>
-      </div>}
+      </div>}</Paged>}
     </section>
   </div>;
 }

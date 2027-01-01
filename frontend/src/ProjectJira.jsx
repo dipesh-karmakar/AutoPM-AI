@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import LockedSetting from "./LockedSetting";
+import Paged from "./Paged";
 
 const CATEGORIES = { new: "To do", indeterminate: "In progress", done: "Done" };
 const COLORS = ["#477be5", "#18a887", "#e5a645", "#9b6ad6", "#e0697a", "#35a9c9", "#8c9f4b", "#a7b5c7"];
@@ -232,22 +233,24 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
                   .filter(([, count]) => count)
                   .map(([type, count]) => `${type}: ${count}`).join(", ")}</p>
                 {creating && <p className="hint" role="status">Ticket creation is in progress. You can leave this page and return to check its status.</p>}
-                <div className="wbs-table-wrap jira-preview" role="region" aria-label="Ticket preview" tabIndex={0}>
-                  <table className="jira-table">
-                    <thead><tr>{["Type", "Summary", "Parent", "Due", "Priority"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
-                    <tbody>
-                      {pending.tickets.map((ticket, index) => (
-                        <tr key={index}>
-                          <td>{ticket.type}</td>
-                          <td className={`jira-level-${ticket.type.toLowerCase()}`}>{ticket.summary}</td>
-                          <td>{ticket.parent || ticket.epic || "-"}</td>
-                          <td>{ticket.due || "-"}</td>
-                          <td>{ticket.priority || "-"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <Paged rows={pending.tickets} label="Ticket preview">{(page, start) => (
+                  <div className="wbs-table-wrap jira-preview" role="region" aria-label="Ticket preview" tabIndex={0}>
+                    <table className="jira-table">
+                      <thead><tr>{["Type", "Summary", "Parent", "Due", "Priority"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
+                      <tbody>
+                        {page.map((ticket, index) => (
+                          <tr key={start + index}>
+                            <td>{ticket.type}</td>
+                            <td className={`jira-level-${ticket.type.toLowerCase()}`}>{ticket.summary}</td>
+                            <td>{ticket.parent || ticket.epic || "-"}</td>
+                            <td>{ticket.due || "-"}</td>
+                            <td>{ticket.priority || "-"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}</Paged>
                 <div className="agent-buttons">
                   <button className="primary" type="button" disabled={Boolean(busy) || creating} onClick={() => decide(pending, "approve")}>{creating ? "Creating..." : "Approve and create"}</button>
                   <button className="secondary" type="button" disabled={Boolean(busy) || creating} onClick={() => decide(pending, "reject")}>Discard</button>
@@ -257,11 +260,21 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
             {data.history.length > 0 && <>
               <h3>Ticket creation history</h3>
               <p className="hint">Showing {data.history.length} of {data.history_total ?? data.history.length} completed requests</p>
-              <ul className="jira-history">
-                {data.history.map((item) => (
-                  <li key={item.id}><strong>{item.source || "Unknown source"}</strong> · {item.status === "failed" ? "Failed" : "Approved"} · {item.result}</li>
-                ))}
-              </ul>
+              <div className="wbs-table-wrap" role="region" aria-label="Ticket creation history" tabIndex={0}>
+                <table className="jira-table">
+                  <thead><tr>{["Requested", "Source", "Status", "Result"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
+                  <tbody>
+                    {data.history.map((item) => (
+                      <tr key={item.id}>
+                        <td>{item.created_at ? new Date(/Z|\+/.test(item.created_at) ? item.created_at : `${item.created_at}Z`).toLocaleString() : "-"}</td>
+                        <td>{item.source || "Unknown source"}</td>
+                        <td><span className={`jira-status ${item.status === "failed" ? "failed" : "done"}`}>{item.status === "failed" ? "Failed" : "Approved"}</span></td>
+                        <td>{item.result}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </>}
           </section>
         )}
@@ -291,11 +304,11 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
           <label>Search {issues.length} of {data.issues.length} tickets
             <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Key or summary" />
           </label>
-          <div className="wbs-table-wrap" role="region" aria-label="Jira tickets" tabIndex={0}>
+          <Paged key={`${search}|${JSON.stringify(filters)}`} rows={issues} label="Jira tickets">{(page) => <div className="wbs-table-wrap" role="region" aria-label="Jira tickets" tabIndex={0}>
             <table className="jira-table">
               <thead><tr>{["Key", "Summary", "Status", "Priority", "Assignee", "Due"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
               <tbody>
-                {issues.map((issue) => (
+                {page.map((issue) => (
                   <tr key={issue.key}>
                     <td><a href={issue.url} target="_blank" rel="noreferrer">{issue.key}</a></td>
                     <td>{issue.summary}</td>
@@ -307,7 +320,7 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
                 ))}
               </tbody>
             </table>
-          </div>
+          </div>}</Paged>
         </section>
       </>}
     </div>

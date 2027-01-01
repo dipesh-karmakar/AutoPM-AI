@@ -414,6 +414,8 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
   const [documentsOpenedFor, setDocumentsOpenedFor] = useState(null);
   const [wbsOpenedFor, setWbsOpenedFor] = useState(null);
   const [scheduleOpenedFor, setScheduleOpenedFor] = useState(null);
+  // Remounts the Schedule tab so it shows a version sent from the WBS tab.
+  const [scheduleVersion, setScheduleVersion] = useState(0);
   const [models, setModels] = useState([]);
   const [providers, setProviders] = useState([]);
   const [model, setModel] = useState("");
@@ -466,7 +468,7 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
           <button key={item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>{item}</button>
         ))}
       </nav>
-      {tab === "Overview" && <ProjectOverview project={project} documents={documents} api={api} openSchedule={() => setTab("Schedule")} />}
+      {tab === "Overview" && <ProjectOverview project={project} documents={documents} api={api} openTab={setTab} />}
       {(tab === "Documents" || documentsOpenedFor === project.id) && (
         <div hidden={tab !== "Documents"}>
           <DocumentsTab
@@ -513,18 +515,19 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
                 loadModels={loadModels} disabled={disabled} />
             )}
             setWorkspaceDirty={setWbsDirty}
+            onScheduleSent={() => { setScheduleVersion((current) => current + 1); setTab("Schedule"); }}
           />
         </div>
       )}
       {(tab === "Schedule" || scheduleOpenedFor === project.id) && (
         <div hidden={tab !== "Schedule"}>
-          <GanttTab key={project.id} api={api} projectId={project.id} canEdit={canDelete} />
+          <GanttTab key={`${project.id}-${scheduleVersion}`} api={api} projectId={project.id} canEdit={canDelete} />
         </div>
       )}
       {tab === "Jira" && <ProjectJira key={project.id} api={api} projectId={project.id} role={role} openSettings={openSettings} />}
       {tab === "Risks" && <RisksTab key={project.id} api={api} projectId={project.id} role={role} model={model}
         modelsLoading={modelsLoading} renderModelPanel={(disabled) => (
-          <ModelPanel apiUrl={API_URL} projectId={project.id} canImport={canImport} models={models} providers={providers} model={model}
+          <ModelPanel compact apiUrl={API_URL} projectId={project.id} canImport={canImport} models={models} providers={providers} model={model}
             setModel={setModel} modelsLoading={modelsLoading} modelError={modelError} setModelError={setModelError}
             loadModels={loadModels} disabled={disabled} />
         )} />}

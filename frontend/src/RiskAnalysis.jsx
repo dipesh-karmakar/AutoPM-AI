@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import Paged from "./Paged";
 import useAiOperation from "./useAiOperation";
 
 const ENDED = {
@@ -62,10 +63,10 @@ export default function RiskAnalysis({ api, projectId, model, modelsLoading, ren
   const canStop = aiOperation.canStop || (!starting && analysis?.status === "running");
 
   return <>
-    {renderModelPanel(running)}
     <section className="panel">
-      <div className="panel-heading"><h2>AI risk analysis</h2>
+      <div className="panel-heading risk-ai-heading"><h2>AI risk analysis</h2>
         <div className="agent-buttons">
+          {renderModelPanel(running)}
           <button className="primary" type="button" disabled={running || !model || modelsLoading} onClick={analyse}>
             {running ? "Analysing..." : "Analyse with AI"}
           </button>
@@ -88,10 +89,10 @@ export default function RiskAnalysis({ api, projectId, model, modelsLoading, ren
         <p className="hint">
           Showing {items.length} of {analysis.total} risk items, highest severity first · {analysis.model} · {new Date(/Z|\+/.test(analysis.updated_at) ? analysis.updated_at : `${analysis.updated_at}Z`).toLocaleString()}
         </p>
-        <div className="wbs-table-wrap risk-analysis" role="region" aria-label="AI risk suggestions" tabIndex={0}>
+        <Paged rows={items} label="AI risk suggestions">{(page) => <div className="wbs-table-wrap risk-analysis" role="region" aria-label="AI risk suggestions" tabIndex={0}>
           <table className="jira-table">
             <thead><tr><th>Risk</th><th>Severity</th><th>AI analysis</th><th>Suggested mitigation</th><th>Action</th></tr></thead>
-            <tbody>{items.map((item) => {
+            <tbody>{page.map((item) => {
               const risk = register.find((entry) => item.ref === `register:${entry.id}`
                 || (item.issue_key && entry.issue_key === item.issue_key && entry.status !== "closed")
                 || entry.title === item.title);
@@ -104,7 +105,7 @@ export default function RiskAnalysis({ api, projectId, model, modelsLoading, ren
               </tr>;
             })}</tbody>
           </table>
-        </div>
+        </div>}</Paged>
       </>}
     </section>
   </>;

@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import LockedSetting from "./LockedSetting";
 import { authHeaders } from "./auth";
 
-export default function ModelPanel({ apiUrl, projectId, canImport, models, providers, model, setModel, modelsLoading, modelError, setModelError, loadModels, disabled }) {
+export default function ModelPanel({ apiUrl, projectId, canImport, models, providers, model, setModel, modelsLoading, modelError, setModelError, loadModels, disabled, compact }) {
   const [modelFile, setModelFile] = useState(null);
   const [templateModel, setTemplateModel] = useState("");
   const [importing, setImporting] = useState(false);
@@ -111,6 +111,25 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
     }
   }
 
+  const modelSelect = (
+    <select value={model} aria-label="AI model" onChange={(event) => setModel(event.target.value)} disabled={modelsLoading || !models.length || disabled || importing}>
+      {!model && <option value="">{modelsLoading ? "Loading models..." : "Select a model"}</option>}
+      {localModels.length > 0 && <optgroup label="Local models">
+        {localModels.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
+      </optgroup>}
+      {onlineModels.length > 0 && <optgroup label="Online providers">
+        {onlineModels.map((item) => <option value={item.name} key={item.name}>{item.label}</option>)}
+      </optgroup>}
+    </select>
+  );
+
+  if (compact) {
+    return <>
+      {modelSelect}
+      {modelError && <span className="alert" role="alert">{modelError}</span>}
+    </>;
+  }
+
   return (
     <section className="panel model-panel">
       <div className="panel-heading">
@@ -120,15 +139,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
       <div className="model-settings">
         <label>
           AI model
-          <select value={model} onChange={(event) => setModel(event.target.value)} disabled={modelsLoading || !models.length || disabled || importing}>
-            {!model && <option value="">{modelsLoading ? "Loading models..." : "Select a model"}</option>}
-            {localModels.length > 0 && <optgroup label="Local models">
-              {localModels.map((item) => <option value={item.name} key={item.name}>{item.name} · {(item.size / 1000000000).toFixed(1)} GB</option>)}
-            </optgroup>}
-            {onlineModels.length > 0 && <optgroup label="Online providers">
-              {onlineModels.map((item) => <option value={item.name} key={item.name}>{item.label}</option>)}
-            </optgroup>}
-          </select>
+          {modelSelect}
         </label>
         <button className="secondary" type="button" onClick={() => loadModels()} disabled={modelsLoading || disabled || importing}>Refresh models</button>
       </div>
