@@ -227,6 +227,12 @@ class AIOperationCreate(BaseModel):
     model: str = Field(min_length=1, max_length=200)
 
 
+class RiskAnalysisRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    allow_external: bool = False
+
+
 class ProjectAIProviderUpdate(BaseModel):
     model: str = Field(min_length=1, max_length=180, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
     api_key: SecretStr | None = None

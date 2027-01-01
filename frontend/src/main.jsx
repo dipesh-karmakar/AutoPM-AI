@@ -522,7 +522,12 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
         </div>
       )}
       {tab === "Jira" && <ProjectJira key={project.id} api={api} projectId={project.id} role={role} openSettings={openSettings} />}
-      {tab === "Risks" && <RisksTab key={project.id} api={api} projectId={project.id} role={role} />}
+      {tab === "Risks" && <RisksTab key={project.id} api={api} projectId={project.id} role={role} model={model}
+        modelsLoading={modelsLoading} renderModelPanel={(disabled) => (
+          <ModelPanel apiUrl={API_URL} projectId={project.id} canImport={canImport} models={models} providers={providers} model={model}
+            setModel={setModel} modelsLoading={modelsLoading} modelError={modelError} setModelError={setModelError}
+            loadModels={loadModels} disabled={disabled} />
+        )} />}
       {!["Overview", "Documents", "WBS", "Schedule", "Jira", "Risks"].includes(tab) && (
         <section className="panel workspace-placeholder">
           <h2>{tab}</h2>

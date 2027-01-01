@@ -8,9 +8,12 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.access import require_project_role
+from app.ai_operations import is_active
 from app.auth import Identity, get_identity
 from app.database import get_db
-from app.models import JiraConnection, JiraProjectLink, ProjectRisk, ProjectSchedule, WBSDraft
+from app.models import (
+    JiraConnection, JiraProjectLink, ProjectRisk, ProjectRiskAnalysis, ProjectSchedule, WBSDraft,
+)
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/risks")
 ROLES = {"viewer", "member", "manager", "admin"}
@@ -140,6 +143,24 @@ def read_risks(project_id: str, db: Session = Depends(get_db), identity: Identit
         "issues": [{"key": issue["key"], "summary": issue.get("summary", "")} for issue in issues],
         "register": [risk_view(record) for record in records],
     }
+
+
+def analysis_view(record: ProjectRiskAnalysis | None) -> dict | None:
+    if record is None:
+        return None
+    status = record.status
+    if status == "running" and not is_active(record.operation_id):
+        status = "interrupted"
+    return {
+        "status": status, "operation_id": record.operation_id, "model": record.model,
+        "updated_at": record.updated_at, **record.result,
+    }
+
+
+@router.get("/analysis")
+def read_analysis(project_id: str, db: Session = Depends(get_db), identity: Identity = Depends(get_identity)):
+    user, _ = require_project_role(project_id, ROLES, db, identity)
+    return {"analysis": analysis_view(db.get(ProjectRiskAnalysis, (project_id, user.id)))}
 
 
 @router.put("/schedules/{schedule_id}/tasks/{uid}/link")

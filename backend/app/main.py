@@ -37,7 +37,8 @@ from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
 from app.knowledge_service import answer_sources, document_chunks, find_passages, generate_answer, standalone_question
 from app.memory import ProjectChatHistory, forget_document
-from app.models import AgentAction, AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, ProjectSchedule, User, WBSDraft
+from app.models import AgentAction, AuditEvent, Document, DocumentSemanticIndex, Membership, Organization, Project, ProjectAIProvider, ProjectRiskAnalysis, ProjectSchedule, User, WBSDraft
+from app.risk_analysis import analyse, collect_items, project_context
 from app.ollama_service import import_model, list_models
 from app.online_ai_service import PROVIDERS, OnlineAIError, online_models, provider_configs, provider_status, use_provider_configs
 from app.schedule_import_service import import_schedule
@@ -64,6 +65,7 @@ from app.schemas import (
     ProjectScheduleOut,
     ProjectScheduleSummary,
     ProjectUpdate,
+    RiskAnalysisRequest,
     WBSDraftOut,
     WBSDraftSummary,
     WBSGenerate,
@@ -963,6 +965,70 @@ def import_wbs_draft(
     detail = WBSDraftOut.model_validate(wbs_detail(draft, db))
     audit(db, identity, request, "wbs.import", draft.id, "success", user.organization_id, project_id)
     return detail
+
+
+@app.post("/api/v1/projects/{project_id}/risks/analysis")
+def create_risk_analysis(
+    project_id: str,
+    payload: RiskAnalysisRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    user, _ = require_project_role(project_id, {"member", "manager", "admin"}, db, identity)
+    user_id, organization_id = user.id, user.organization_id
+    operation = start_ai_operation(payload.operation_id, project_id, identity, payload.model)
+    try:
+        with use_provider_configs(provider_configs(db, project_id)), activate(operation):
+            record = db.get(ProjectRiskAnalysis, (project_id, user_id))
+            if record and risks.analysis_view(record)["status"] == "running":
+                raise HTTPException(status_code=409, detail="A risk analysis is already running.")
+            validate_ai_model(payload.model, payload.allow_external)
+            data = risks.read_risks(project_id, db, identity)
+            items = collect_items(data)
+            if not items:
+                raise HTTPException(status_code=422, detail="There are no open risks or signals to analyse.")
+            if record is None:
+                record = ProjectRiskAnalysis(project_id=project_id, user_id=user_id)
+                db.add(record)
+            record.status, record.operation_id, record.model = "running", operation.id, payload.model
+            record.result = {}
+
+            def progress(result):
+                record.result = {**result, "points": list(result["points"]), "items": list(result["items"])}
+                db.commit()
+
+            def finish(status, outcome, error=""):
+                record.status = status
+                record.result = {**record.result, "error": error}
+                audit(db, identity, request, "risk.analyse", project_id, outcome, organization_id, project_id)
+
+            try:
+                analyse(project_context(data), items, payload.model, progress)
+            except OperationCancelled:
+                raise
+            except (httpx.HTTPError, ValueError, OnlineAIError) as error:
+                operation.check()
+                logger.warning("Risk analysis failed: %s", type(error).__name__)
+                detail = ("Local AI is unavailable or timed out. Check Ollama." if isinstance(error, httpx.HTTPError)
+                          else str(error))
+                finish("failed", "failed", detail)
+                raise HTTPException(status_code=503, detail=detail) from error
+            except Exception:
+                finish("failed", "failed", "Risk analysis failed unexpectedly.")
+                raise
+            finish("done", "success")
+            return {"analysis": risks.analysis_view(record)}
+    except OperationCancelled as error:
+        db.rollback()
+        detail = finish_cancelled(operation)
+        record = db.get(ProjectRiskAnalysis, (project_id, user_id))
+        if record and record.operation_id == operation.id:
+            record.status = "stopped"
+        audit(db, identity, request, "risk.analyse", project_id, "cancelled", organization_id, project_id)
+        raise HTTPException(status_code=409, detail=detail) from error
+    finally:
+        release(operation)
 
 
 def schedule_summary(schedule):

@@ -102,6 +102,13 @@ severity and schedule-comparison breakdowns; select a category to filter.
 Snapshot truncation and refresh time are
 shown; refresh Jira to update the signals.
 
+**Analyse with AI** (members and above) refreshes Jira, then sends the open
+register risks, ticket signals and schedule status to the selected model. It
+returns overall points, and analysis with a suggested mitigation for up to 30
+items, highest severity first. Online providers ask for confirmation. Use a
+suggestion to pre-fill the risk form; nothing is saved until you save it. The
+latest analysis is kept per user.
+
 Plan vs actual compares the latest imported schedule's finish dates to Jira
 status, not a percent-complete estimate. Unlinked or unavailable tickets are
 unknown. Select a Jira ticket explicitly for an existing schedule task; links

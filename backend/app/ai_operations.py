@@ -101,6 +101,11 @@ def cancel(operation_id, project_id, subject):
         operation.cancel()
 
 
+def is_active(operation_id):
+    with _registry_lock:
+        return operation_id in _operations
+
+
 def release(operation):
     with _registry_lock:
         _operations.pop(operation.id, None)

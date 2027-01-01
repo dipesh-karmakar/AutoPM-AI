@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import RiskAnalysis from "./RiskAnalysis";
 
 const EMPTY = { title: "", severity: "medium", evidence: "", owner: "", mitigation: "", status: "open", area: "", issue_key: null };
 const KINDS = [["overdue", "Overdue"], ["upcoming", "Due within 7 days"], ["blocked", "Blocked"], ["unassigned", "Unassigned"]];
@@ -57,7 +58,8 @@ function BreakdownChart({ title, description, entries, items, field, selected, o
   </article>;
 }
 
-export default function RisksTab({ api, projectId, role }) {
+export default function RisksTab({ api, projectId, role, model, modelsLoading, renderModelPanel }) {
+  const formRef = useRef(null);
   const base = `/api/v1/projects/${projectId}/risks`;
   const canEdit = ["member", "manager", "admin"].includes(role);
   const [data, setData] = useState(null);
@@ -76,6 +78,7 @@ export default function RisksTab({ api, projectId, role }) {
   }
 
   useEffect(() => { load().catch((err) => setError(err.message)); }, [projectId]);
+  useEffect(() => { if (form) formRef.current?.scrollIntoView({ block: "nearest" }); }, [editing, form?.title]);
 
   async function refresh() {
     setBusy(true);
@@ -142,6 +145,17 @@ export default function RisksTab({ api, projectId, role }) {
   };
   const change = (field, value) => setForm((current) => ({ ...current, [field]: value }));
 
+  const useSuggestion = (item, risk) => {
+    if (risk) {
+      openForm({ ...risk, mitigation: item.suggestion }, risk.id);
+    } else {
+      openForm({
+        ...EMPTY, title: item.title.slice(0, 255), severity: item.severity, evidence: item.evidence.slice(0, 5000),
+        owner: item.owner, area: item.area, issue_key: item.issue_key, mitigation: item.suggestion,
+      });
+    }
+  };
+
   return <div className="risk-page">
     <section className="panel">
       <div className="panel-heading"><div><p className="eyebrow">PROJECT HEALTH</p><h2>Risks</h2></div>
@@ -162,6 +176,9 @@ export default function RisksTab({ api, projectId, role }) {
           ? data.comparisons.filter((row) => row.state === "overdue").length : "—"}</strong></article>
       </div>
     </section>
+    {canEdit && <RiskAnalysis api={api} projectId={projectId} model={model} modelsLoading={modelsLoading}
+      renderModelPanel={renderModelPanel} register={data.register} jiraLinked={Boolean(data.connected && data.project_key)}
+      onJiraRefreshed={load} onUse={useSuggestion} />}
     <div className="risk-charts">
       <BreakdownChart title="Ticket signals" description="A ticket may have more than one signal."
         entries={SIGNAL_CHART} items={signalItems} field="kind" selected={signalFilter} onSelect={setSignalFilter}
@@ -244,7 +261,7 @@ export default function RisksTab({ api, projectId, role }) {
       <div className="panel-heading"><h2>Risk register</h2>
         {canEdit && <button className="secondary" type="button" onClick={() => openForm()}>Add risk</button>}</div>
       <p className="hint">Showing {register.length} of {data.register.length} risks</p>
-      {form && <form className="risk-form" onSubmit={save}>
+      {form && <form className="risk-form" ref={formRef} onSubmit={save}>
         <label>Title<input required maxLength={255} value={form.title} onChange={(e) => change("title", e.target.value)} /></label>
         <div className="risk-filters">
           <label>Severity<select value={form.severity} onChange={(e) => change("severity", e.target.value)}>
