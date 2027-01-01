@@ -257,6 +257,8 @@ class WBSItem(BaseModel):
     dependencies: list[str] = Field(default_factory=list)
     source_ids: list[str] = Field(default_factory=list)
     source_ref: str | None = None
+    jira_key: str | None = None
+    jira_site: str | None = None
     user_edited: bool = False
 
     @field_validator("title")
@@ -366,6 +368,8 @@ class ScheduleTask(BaseModel):
     total_slack: str | None
     cost: float | None
     priority: int | None
+    wbs_item_id: str | None = None
+    wbs_draft_id: str | None = None
 
 
 class ProjectScheduleSummary(BaseModel):

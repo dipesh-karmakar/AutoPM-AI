@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.datastructures import Headers
 
-from app import jira, local_auth
+from app import jira, local_auth, risks
 from app.access import ensure_user, require_project_role
 from app.agent import project_tools, run_agent
 from app.ai_operations import (
@@ -81,6 +81,7 @@ app = FastAPI(title="AutoPM AI", version="0.1.0", lifespan=lifespan)
 app.include_router(local_auth.router)
 app.include_router(jira.router)
 app.include_router(jira.project_router)
+app.include_router(risks.router)
 logger = logging.getLogger(__name__)
 app.add_middleware(
     CORSMiddleware,
@@ -689,7 +690,7 @@ def execute_agent_action(action, project_id, request, db, identity):
         if identity.token_kind != "session":
             raise HTTPException(status_code=403, detail="Sign in to the application to approve Jira tickets.")
         user = jira.member(db, identity, project_id, {"member", "manager", "admin"})
-        return jira.create_tickets(db, user, arguments)
+        return jira.create_tickets(db, user, project_id, arguments)
     if action.tool == "update_project":
         update_project(project_id, ProjectUpdate(**arguments), request, db, identity)
         return "Project updated."
@@ -844,7 +845,7 @@ def export_wbs_draft(
     draft = get_wbs_draft(db, project_id, draft_id)
     if not 1990 <= start.year <= 2100:
         raise HTTPException(status_code=422, detail="Choose a start date between 1990 and 2100.")
-    return {"filename": f"wbs-{start}.xml", "content": project_xml(draft.items, start, f"WBS {start}")}
+    return {"filename": f"wbs-{start}.xml", "content": project_xml(draft.items, start, f"WBS {start}", draft.id)}
 
 
 @app.post("/api/v1/projects/{project_id}/wbs/drafts", response_model=WBSDraftOut, status_code=201)
@@ -1049,6 +1050,8 @@ def update_wbs_draft(
             raise HTTPException(status_code=422, detail="Original source references cannot be changed")
         if data["source_ref"] != (previous.get("source_ref") if previous else None):
             raise HTTPException(status_code=422, detail="Original import references cannot be changed")
+        if any(data[field] != (previous.get(field) if previous else None) for field in ("jira_key", "jira_site")):
+            raise HTTPException(status_code=422, detail="Jira links cannot be changed in the WBS editor")
         editable = ("parent_id", "title", "description", "owner", "effort_days", "dependencies")
         data["user_edited"] = previous is None or previous["user_edited"] or any(
             data[field] != previous[field] for field in editable

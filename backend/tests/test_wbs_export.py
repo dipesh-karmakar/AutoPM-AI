@@ -33,7 +33,8 @@ def test_saved_wbs_imports_as_schedule():
         {"id": "b", "parent_id": "s", "title": "Test", "dependencies": ["Epic / Build"]},
     ]
     # 2027-01-01 is a Friday. The two tasks depend on each other, so one link is ignored.
-    content = project_xml(items, date(2027, 1, 1), "Plan")
+    items[2]["jira_key"] = "ABC-12"
+    content = project_xml(items, date(2027, 1, 1), "Plan", "draft-1")
     tasks, _ = import_schedule(BytesIO(content.encode()), "plan.xml")
     by_name = {task["name"]: task for task in tasks}
     assert by_name["Story"]["parent_uid"] == by_name["Epic"]["uid"] and by_name["Epic"]["summary"]
@@ -42,3 +43,5 @@ def test_saved_wbs_imports_as_schedule():
     assert by_name["Build"]["finish"].startswith("2027-01-05")
     assert [link["uid"] for link in by_name["Build"]["predecessors"]] == [by_name["Test"]["uid"]]
     assert by_name["Build"]["assignees"] == "Asha"
+    assert by_name["Build"]["wbs_draft_id"] == "draft-1"
+    assert by_name["Build"]["wbs_item_id"] == "a"

@@ -71,6 +71,8 @@ def schedule_tasks(project):
             "total_slack": str(slack) if slack is not None else None,
             "cost": number(task.getCost(), "cost"),
             "priority": int(priority.getValue()) if priority is not None else None,
+            "wbs_item_id": str(task.getText(1)) if task.getText(1) else None,
+            "wbs_draft_id": str(task.getText(2)) if task.getText(2) else None,
         })
     if not tasks:
         raise ValueError("The Project file does not contain any tasks.")

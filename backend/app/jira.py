@@ -11,6 +11,7 @@ from datetime import date, timedelta
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.access import require_project_role
@@ -91,7 +92,7 @@ def issue_summary(site: str, issue: dict) -> dict:
     category = ((fields.get("status") or {}).get("statusCategory") or {}).get("key")
     return {
         "key": issue["key"], "url": f"{site}/browse/{issue['key']}", "summary": fields.get("summary") or "",
-        "status": name("status"), "category": category if category in ("new", "indeterminate", "done") else "new",
+        "status": name("status"), "category": category if category in ("new", "indeterminate", "done") else None,
         "type": name("issuetype"), "priority": name("priority"), "assignee": name("assignee", "displayName"),
         "project": name("project"), "due": fields.get("duedate"), "updated": fields.get("updated"),
         "labels": fields.get("labels") or [],
@@ -166,16 +167,21 @@ def read_project_jira(project_id: str, db: Session = Depends(get_db), identity: 
     actions = db.query(AgentAction).filter_by(
         user_id=user.id, project_id=project_id, tool="create_jira_tickets"
     ).order_by(AgentAction.created_at.desc()).all()
-    view["preview"] = next(({
-        "id": item.id, "project_key": item.arguments["project_key"], "source": item.arguments.get("source"),
-        "tickets": item.arguments["tickets"],
-    } for item in actions if item.status == "pending"), None)
+    def action_view(item):
+        return {
+            "id": item.id, "project_key": item.arguments["project_key"], "source": item.arguments.get("source"),
+            "tickets": item.arguments["tickets"],
+        }
+
+    view["preview"] = next((action_view(item) for item in actions if item.status == "pending"), None)
+    view["executing"] = next((action_view(item) for item in actions if item.status == "executing"), None)
+    view["history_total"] = sum(item.status in ("approved", "failed") for item in actions)
     view["history"] = [{
         "id": item.id, "created_at": item.created_at, "status": item.status, "result": item.result,
         "source": item.arguments.get("source"),
     } for item in actions if item.status in ("approved", "failed")][:5]
     schedule = db.query(ProjectSchedule).filter_by(project_id=project_id).order_by(
-        ProjectSchedule.created_at.desc()).first()
+        ProjectSchedule.created_at.desc(), ProjectSchedule.id.desc()).first()
     view["sources"] = [{"id": draft.id, "label": wbs_label(draft)} for draft in wbs_drafts(db, project_id)]
     if schedule:
         view["sources"].insert(0, {"id": "schedule", "label": f"Schedule {schedule.import_filename}"})
@@ -195,7 +201,7 @@ def link_project_jira(project_id: str, payload: JiraProjectSave, db: Session = D
     return read_project_jira(project_id, db, identity)
 
 
-def hierarchy_tickets(items: list[dict], details) -> list[TicketDraft]:
+def hierarchy_tickets(items: list[dict], details, source_ids=None) -> list[TicketDraft]:
     """Level 1 becomes Epics, level 2 Stories, and the lowest items below a Story its Tasks.
 
     ``items`` have id, parent_id and title; ``details(item, path)`` gives the other ticket fields.
@@ -225,6 +231,8 @@ def hierarchy_tickets(items: list[dict], details) -> list[TicketDraft]:
             summary, number = f"{base[:245]} {number}", number + 1
         used.add(summary)
         tickets.append(TicketDraft(summary=summary, type=kind, parent=parent, **details(item, path)))
+        if source_ids is not None:
+            source_ids[summary] = item["id"]
         return summary
 
     def add_tasks(item, path, story):
@@ -243,12 +251,8 @@ def hierarchy_tickets(items: list[dict], details) -> list[TicketDraft]:
     return tickets
 
 
-def schedule_tickets(db: Session, project_id: str) -> list[TicketDraft]:
+def schedule_tickets(schedule: ProjectSchedule, source_ids: dict) -> list[TicketDraft]:
     """Tickets from the schedule outline, so no model has to invent them."""
-    schedule = db.query(ProjectSchedule).filter_by(project_id=project_id).order_by(
-        ProjectSchedule.created_at.desc()).first()
-    if schedule is None:
-        raise HTTPException(status_code=409, detail="Import a schedule for this project first.")
     names = {task.get("uid"): task["name"] for task in schedule.tasks}
 
     def details(task, path):
@@ -266,7 +270,7 @@ def schedule_tickets(db: Session, project_id: str) -> list[TicketDraft]:
     return hierarchy_tickets([
         {**task, "id": task.get("uid"), "parent_id": task.get("parent_uid"), "title": task["name"]}
         for task in schedule.tasks
-    ], details)
+    ], details, source_ids)
 
 
 def risk_test_tickets() -> list[TicketDraft]:
@@ -294,7 +298,7 @@ def wbs_label(draft: WBSDraft) -> str:
     return f"WBS {draft.import_filename or draft.model} ({len(draft.items)} items, {draft.created_at:%d %b %Y %H:%M} UTC)"
 
 
-def wbs_tickets(draft: WBSDraft) -> list[TicketDraft]:
+def wbs_tickets(draft: WBSDraft, source_ids: dict) -> list[TicketDraft]:
     def details(item, path):
         lines = [item.get("description") or ""]
         if path:
@@ -305,23 +309,31 @@ def wbs_tickets(draft: WBSDraft) -> list[TicketDraft]:
             lines.append(f"Owner: {item['owner']}")
         return {"labels": ["wbs"], "description": "\n".join(filter(None, lines))[:5000]}
 
-    return hierarchy_tickets(draft.items, details)
+    return hierarchy_tickets(draft.items, details, source_ids)
 
 
 def create_proposal(db: Session, project_id: str, request: TicketProposal) -> dict:
     """The AgentAction fields for a set of tickets awaiting approval."""
     key = linked_key(db, project_id)
-    tickets, sources = list(request.tickets), []
+    tickets, sources, wbs_sources, wbs_start, wbs_revision = list(request.tickets), [], {}, None, None
+    schedule_sources, schedule_start, schedule_id = {}, None, None
     if request.tickets:
         sources.append("AI or MCP suggestion")
     if request.from_schedule:
-        tickets += schedule_tickets(db, project_id)
+        schedule = db.query(ProjectSchedule).filter_by(project_id=project_id).order_by(
+            ProjectSchedule.created_at.desc(), ProjectSchedule.id.desc()).first()
+        if schedule is None:
+            raise HTTPException(status_code=409, detail="Import a schedule for this project first.")
+        schedule_id, schedule_start = schedule.id, len(tickets)
+        tickets += schedule_tickets(schedule, schedule_sources)
         sources.append("Project schedule")
     if request.wbs_draft_id:
         draft = db.query(WBSDraft).filter_by(project_id=project_id, id=request.wbs_draft_id).first()
         if draft is None:
             raise HTTPException(status_code=404, detail="WBS draft not found.")
-        tickets += wbs_tickets(draft)
+        wbs_revision = draft.revision
+        wbs_start = len(tickets)
+        tickets += wbs_tickets(draft, wbs_sources)
         sources.append(wbs_label(draft))
     if request.include_risk_tests:
         tickets += risk_test_tickets()
@@ -332,9 +344,18 @@ def create_proposal(db: Session, project_id: str, request: TicketProposal) -> di
         raise HTTPException(status_code=422, detail=f"Propose at most {MAX_NEW_TICKETS} tickets at a time.")
     source = " + ".join(sources)
     lines = [f"- {item.type}: {item.summary}" + (f" (due {item.due})" if item.due else "") for item in tickets]
+    serialized = [item.model_dump() for item in tickets]
+    if schedule_start is not None:
+        for item in serialized[schedule_start:schedule_start + len(schedule_sources)]:
+            item["schedule_task_uid"] = schedule_sources[item["summary"]]
+    if wbs_start is not None:
+        for item in serialized[wbs_start:wbs_start + len(wbs_sources)]:
+            item["wbs_item_id"] = wbs_sources[item["summary"]]
     return {
         "tool": "create_jira_tickets",
-        "arguments": {"project_key": key, "source": source, "tickets": [item.model_dump() for item in tickets]},
+        "arguments": {"project_key": key, "source": source, "tickets": serialized,
+                      "wbs_draft_id": request.wbs_draft_id, "wbs_revision": wbs_revision,
+                      "schedule_id": schedule_id},
         "summary": f"Create {len(tickets)} Jira tickets in {key} from {source}:\n" + "\n".join(lines),
     }
 
@@ -377,12 +398,76 @@ def existing_tickets(site, email, token, key) -> dict[str, str]:
             return found
 
 
-def create_tickets(db: Session, user: User, arguments: dict) -> str:
+def save_wbs_ticket(db: Session, draft_id: str | None, item_id: str | None, issue_key: str, site: str):
+    if not draft_id or not item_id:
+        return
+    draft = db.query(WBSDraft).filter_by(id=draft_id).with_for_update().first()
+    if draft is None:
+        raise HTTPException(status_code=409, detail=f"Created {issue_key}, but its WBS draft no longer exists.")
+    if not any(item["id"] == item_id for item in draft.items):
+        raise HTTPException(status_code=409, detail=f"Created {issue_key}, but its WBS item no longer exists.")
+    draft.items = [
+        {**item, "jira_key": issue_key, "jira_site": site} if item["id"] == item_id else item
+        for item in draft.items
+    ]
+    draft.revision += 1
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        logger.exception("Could not save WBS link for Jira issue %s", issue_key)
+        raise HTTPException(status_code=500, detail=f"Created {issue_key} in Jira, but could not save its WBS link. "
+                            "Link it manually on the Risks page.") from error
+
+
+def save_schedule_ticket(db: Session, project_id: str, schedule_id: str | None, task_uid: int | None,
+                         issue_key: str, site: str) -> bool:
+    if schedule_id is None or task_uid is None:
+        return True
+    schedule = db.query(ProjectSchedule).filter_by(
+        id=schedule_id, project_id=project_id).with_for_update().populate_existing().first()
+    if schedule is None:
+        raise HTTPException(status_code=409, detail=f"Created {issue_key}, but its schedule no longer exists.")
+    task = next((item for item in schedule.tasks if item["uid"] == task_uid), None)
+    if task is None:
+        raise HTTPException(status_code=409, detail=f"Created {issue_key}, but its schedule task no longer exists.")
+    existing = task.get("jira_link") or {}
+    if existing.get("key") and (existing["key"] != issue_key or existing.get("site") != site):
+        return False
+    schedule.tasks = [
+        {**item, "jira_link": {"key": issue_key, "site": site}} if item["uid"] == task_uid else item
+        for item in schedule.tasks
+    ]
+    try:
+        db.commit()
+    except SQLAlchemyError as error:
+        db.rollback()
+        logger.exception("Could not save schedule link for Jira issue %s", issue_key)
+        raise HTTPException(status_code=500, detail=f"Created {issue_key} in Jira, but could not save its schedule "
+                            "link. Link it manually on the Risks page.") from error
+    return True
+
+
+def create_tickets(db: Session, user: User, project_id: str, arguments: dict) -> str:
     """Runs only after the user approved the proposal."""
+    if linked_key(db, project_id) != arguments["project_key"]:
+        raise HTTPException(status_code=409, detail="The linked Jira project changed. Create a new Jira preview.")
+    schedule_id = arguments.get("schedule_id")
+    if schedule_id:
+        latest = db.query(ProjectSchedule).filter_by(project_id=project_id).order_by(
+            ProjectSchedule.created_at.desc(), ProjectSchedule.id.desc()).first()
+        if latest is None or latest.id != schedule_id:
+            raise HTTPException(status_code=409, detail="The latest schedule changed. Create a new Jira preview.")
+    elif "Project schedule" in (arguments.get("source") or ""):
+        raise HTTPException(status_code=409, detail="This schedule preview is outdated. Create a new Jira preview.")
+    if arguments.get("wbs_draft_id") and arguments.get("wbs_revision") is not None:
+        draft = db.get(WBSDraft, arguments["wbs_draft_id"])
+        if draft is None or draft.revision != arguments["wbs_revision"]:
+            raise HTTPException(status_code=409, detail="The WBS changed since this preview. Create a new preview.")
     connection, token = credentials(db, user)
     account = (connection.site_url, connection.email, token)
     key = arguments["project_key"]
-    created, skipped, dropped = 0, 0, set()
+    created, skipped, preserved, dropped = 0, 0, 0, set()
     try:
         types = issue_types(*account, key)
         by_name = {item["name"].lower(): item["name"] for item in types}
@@ -428,6 +513,12 @@ def create_tickets(db: Session, user: User, arguments: dict) -> str:
                         del fields[name]
                     dropped |= unwanted
             created += 1
+            save_wbs_ticket(db, arguments.get("wbs_draft_id"),
+                            ticket.get("wbs_item_id"),
+                            keys[ticket["summary"]], connection.site_url)
+            if not save_schedule_ticket(db, project_id, schedule_id, ticket.get("schedule_task_uid"),
+                                        keys[ticket["summary"]], connection.site_url):
+                preserved += 1
     except JiraError as error:
         record(db, user, "jira.create", "failed")
         raise HTTPException(status_code=502, detail=f"Created {created} tickets, then stopped. {error}") from error
@@ -441,6 +532,8 @@ def create_tickets(db: Session, user: User, arguments: dict) -> str:
     result = f"Created {created} tickets in {key}."
     if skipped:
         result += f" Skipped {skipped} that already exist."
+    if preserved:
+        result += f" Kept {preserved} existing schedule links; review them on the Risks page."
     if dropped:
         result += f" Jira did not accept these fields: {', '.join(sorted(dropped))}."
     return result

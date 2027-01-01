@@ -40,6 +40,7 @@ function WbsItemEditor({ item, number, depth, type, sources, parentOptions, impo
             <div className="wbs-cell-meta">
               <span className={`wbs-type wbs-type-${type.toLowerCase()}`}>{type}</span>
               {item.source_ref && <span className="wbs-source-ref">{item.source_ref}</span>}
+              {item.jira_key && <span className="wbs-source-ref">Jira: {item.jira_key}</span>}
               {item.user_edited && <span className="wbs-edited">EDITED</span>}
             </div>
           </div>

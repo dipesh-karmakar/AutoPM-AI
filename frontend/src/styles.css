@@ -328,6 +328,20 @@ input[type="file"] { padding: 8px; }
 .jira-status.indeterminate { background: #e2ebfc; }
 .jira-status.done { background: #dcf4ee; }
 .jira-overdue { color: #b3263a; font-weight: 700; }
+.risk-page { display: grid; gap: 16px; }
+.risk-page > * { min-width: 0; }
+.risk-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 16px; }
+.risk-chart { min-width: 0; }
+.risk-chart h3 { margin: 0; }
+.risk-chart .insights-content { margin-top: 16px; }
+.risk-chart-empty { margin: 24px 0; color: #65768d; font-size: 13px; }
+.metrics.risk-metrics { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 16px 0 0; }
+.risk-metrics article { min-height: 0; }
+.risk-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.risk-form { display: grid; gap: 10px; margin: 14px 0; }
+.jira-page .wbs-table-wrap { max-height: 16.5rem; }
+.risk-page .wbs-table-wrap { max-height: 24.5rem; }
+.jira-page .jira-history { max-height: 12rem; overflow-y: auto; }
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
   aside { padding: 14px 20px; }

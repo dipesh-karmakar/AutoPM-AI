@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import LockedSetting from "./LockedSetting";
 
 const CATEGORIES = { new: "To do", indeterminate: "In progress", done: "Done" };
@@ -39,6 +39,7 @@ function Chart({ title, name, issues, filters, toggle, donut }) {
   return (
     <article className="panel jira-chart">
       <h3>{title}</h3>
+      <p className="hint">{rows.length} categories · {total} tickets</p>
       <div className="insights-content">
         {donut && (
           <div className="insights-ring" aria-hidden="true" style={{ background: total ? `conic-gradient(${stops.join(", ")})` : "#e8eef5" }}>
@@ -76,10 +77,13 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const loadRequest = useRef(0);
   const picking = data?.connected && (!data.project_key || changing);
 
   async function load() {
-    setData(await api(`${base}/jira`));
+    const request = ++loadRequest.current;
+    const result = await api(`${base}/jira`);
+    if (request === loadRequest.current) setData(result);
   }
 
   useEffect(() => {
@@ -89,6 +93,12 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
   useEffect(() => {
     if (picking && canLink) api("/api/v1/jira/projects").then(setJiraProjects).catch((err) => setError(err.message));
   }, [picking]);
+
+  useEffect(() => {
+    if (!data?.executing) return undefined;
+    const timer = setInterval(() => load().catch((err) => setError(err.message)), 3000);
+    return () => clearInterval(timer);
+  }, [data?.executing?.id]);
 
   async function run(label, action) {
     setBusy(label);
@@ -131,10 +141,13 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
     }));
   };
 
-  const decide = (action, decision) => run(action.id, async () => {
-    const result = await api(`${base}/agent/actions/${action.id}/${decision}`, { method: "POST" });
-    if (decision === "approve") setMessage(result.result);
-  });
+  const decide = (action, decision) => {
+    if (decision === "approve") setData((current) => ({ ...current, preview: null, executing: action }));
+    return run(action.id, async () => {
+      const result = await api(`${base}/agent/actions/${action.id}/${decision}`, { method: "POST" });
+      if (decision === "approve") setMessage(result.result);
+    });
+  };
 
   function toggle(name, value) {
     setFilters((current) => ({ ...current, [name]: current[name] === value ? undefined : value }));
@@ -157,7 +170,8 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
   const cards = [[undefined, "All tickets"], ...Object.entries(CATEGORIES), ["overdue", "Overdue"]];
   // The server stores UTC without a zone suffix.
   const fetched = data.fetched_at && new Date(/Z|\+/.test(data.fetched_at) ? data.fetched_at : `${data.fetched_at}Z`);
-  const pending = data.preview;
+  const creating = Boolean(data.executing);
+  const pending = data.executing || data.preview;
   const projectName = data.issues[0]?.project;
 
   return (
@@ -187,8 +201,8 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
         <section className="panel">
           <LockedSetting title={`Jira project ${projectName ? `${projectName} (${data.project_key})` : data.project_key}`} badge="Linked"
             details={[["Site", data.site_url], ["Last refreshed", fetched ? fetched.toLocaleString() : "Not yet"]]}>
-            <button className="primary" type="button" disabled={Boolean(busy)} onClick={refresh}>{busy === "refresh" ? "Refreshing..." : "Refresh tickets"}</button>
-            {canLink && <button className="secondary" type="button" onClick={() => setChanging(true)}>Change</button>}
+            <button className="primary" type="button" disabled={Boolean(busy) || creating} onClick={refresh}>{busy === "refresh" ? "Refreshing..." : "Refresh tickets"}</button>
+            {canLink && <button className="secondary" type="button" disabled={Boolean(busy) || creating} onClick={() => setChanging(true)}>Change</button>}
           </LockedSetting>
           {data.truncated && <p className="hint">Only the most recently updated tickets of your account are kept.</p>}
         </section>
@@ -196,27 +210,29 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
           <section className="panel">
             <h2>Create tickets</h2>
             <p className="hint">Preview first. Nothing is created in Jira until you approve. The AI Assistant and MCP can also propose tickets.</p>
+            <p className="hint">New tickets created from the schedule link to its tasks automatically. Existing tickets skipped as duplicates are not linked automatically.</p>
             <form className="jira-create" onSubmit={propose}>
               <label>Create from
-                <select value={source} onChange={(event) => setSource(event.target.value)}>
+                <select value={source} disabled={Boolean(busy) || creating} onChange={(event) => setSource(event.target.value)}>
                   {data.sources.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
                   <option value="">Nothing else, risk samples only</option>
                 </select>
               </label>
-              <label className="jira-check"><input type="checkbox" checked={riskTests} onChange={(event) => setRiskTests(event.target.checked)} />Optional: add six sample [TEST] risk tickets</label>
-              <button className="secondary" disabled={Boolean(busy) || (!source && !riskTests)}>{pending ? "Replace preview" : "Preview tickets"}</button>
+              <label className="jira-check"><input type="checkbox" checked={riskTests} disabled={Boolean(busy) || creating} onChange={(event) => setRiskTests(event.target.checked)} />Optional: add six sample [TEST] risk tickets</label>
+              <button className="secondary" disabled={Boolean(busy) || creating || (!source && !riskTests)}>{pending ? "Replace preview" : "Preview tickets"}</button>
             </form>
             {pending && (
               <article className="jira-proposal">
                 <div className="locked-heading">
                   <strong>{pending.tickets.length} tickets for {pending.project_key}</strong>
-                  <span className="jira-status">Not created yet</span>
+                  <span className="jira-status">{creating ? "Creating..." : "Not created yet"}</span>
                 </div>
                 <p className="hint">From: {pending.source || "unknown"} · {["Epic", "Story", "Task", "Bug"]
                   .map((type) => [type, pending.tickets.filter((ticket) => ticket.type === type).length])
                   .filter(([, count]) => count)
                   .map(([type, count]) => `${type}: ${count}`).join(", ")}</p>
-                <div className="wbs-table-wrap jira-preview" tabIndex={0}>
+                {creating && <p className="hint" role="status">Ticket creation is in progress. You can leave this page and return to check its status.</p>}
+                <div className="wbs-table-wrap jira-preview" role="region" aria-label="Ticket preview" tabIndex={0}>
                   <table className="jira-table">
                     <thead><tr>{["Type", "Summary", "Parent", "Due", "Priority"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
                     <tbody>
@@ -233,16 +249,17 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
                   </table>
                 </div>
                 <div className="agent-buttons">
-                  <button className="primary" type="button" disabled={Boolean(busy)} onClick={() => decide(pending, "approve")}>{busy === pending.id ? "Creating..." : "Approve and create"}</button>
-                  <button className="secondary" type="button" disabled={Boolean(busy)} onClick={() => decide(pending, "reject")}>Discard</button>
+                  <button className="primary" type="button" disabled={Boolean(busy) || creating} onClick={() => decide(pending, "approve")}>{creating ? "Creating..." : "Approve and create"}</button>
+                  <button className="secondary" type="button" disabled={Boolean(busy) || creating} onClick={() => decide(pending, "reject")}>Discard</button>
                 </div>
               </article>
             )}
             {data.history.length > 0 && <>
-              <h3>Created from</h3>
+              <h3>Ticket creation history</h3>
+              <p className="hint">Showing {data.history.length} of {data.history_total ?? data.history.length} completed requests</p>
               <ul className="jira-history">
                 {data.history.map((item) => (
-                  <li key={item.id}><strong>{item.source || "Unknown source"}</strong> · {item.result}</li>
+                  <li key={item.id}><strong>{item.source || "Unknown source"}</strong> · {item.status === "failed" ? "Failed" : "Approved"} · {item.result}</li>
                 ))}
               </ul>
             </>}
@@ -269,12 +286,12 @@ export default function ProjectJira({ api, projectId, role, openSettings }) {
         </div>
         <section className="panel">
           <div className="agent-buttons">
-            <button className="secondary" type="button" disabled={Boolean(busy)} onClick={refresh}>{busy === "refresh" ? "Refreshing..." : "Refresh list"}</button>
+            <button className="secondary" type="button" disabled={Boolean(busy) || creating} onClick={refresh}>{busy === "refresh" ? "Refreshing..." : "Refresh list"}</button>
           </div>
           <label>Search {issues.length} of {data.issues.length} tickets
             <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Key or summary" />
           </label>
-          <div className="wbs-table-wrap" tabIndex={0}>
+          <div className="wbs-table-wrap" role="region" aria-label="Jira tickets" tabIndex={0}>
             <table className="jira-table">
               <thead><tr>{["Key", "Summary", "Status", "Priority", "Assignee", "Due"].map((name) => <th key={name}>{name}</th>)}</tr></thead>
               <tbody>

@@ -29,7 +29,7 @@ def text(value) -> str:
     return re.sub(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", str(value or ""))
 
 
-def project_xml(items: list[dict], start: date, name: str) -> str:
+def project_xml(items: list[dict], start: date, name: str, draft_id: str | None = None) -> str:
     """Working days are Monday to Friday; a task starts after the tasks it depends on finish."""
     children = {}
     for item in items:
@@ -130,10 +130,14 @@ def project_xml(items: list[dict], start: date, name: str) -> str:
         add(assignment, "UID", index)
         add(assignment, "TaskUID", task_uid)
         add(assignment, "ResourceUID", resource_uid)
-    return as_ms_project(ElementTree.tostring(project, encoding="utf-8"))
+    provenance = {
+        uids[item["id"]]: (item["id"], draft_id, item.get("jira_key"))
+        for item, _ in rows
+    } if draft_id else {}
+    return as_ms_project(ElementTree.tostring(project, encoding="utf-8"), provenance)
 
 
-def as_ms_project(content: bytes) -> str:
+def as_ms_project(content: bytes, provenance: dict) -> str:
     """Let MPXJ rewrite the outline with the calendar and defaults MS Project expects."""
     start_jvm()
     try:
@@ -144,6 +148,12 @@ def as_ms_project(content: bytes) -> str:
         document.setDefaultCalendar(document.getDefaultCalendar())
         for task in document.getTasks():
             task.setEstimated(False)
+            source = provenance.get(int(task.getUniqueID())) if task.getUniqueID() is not None else None
+            if source:
+                task.setText(1, source[0])
+                task.setText(2, source[1])
+                if source[2]:
+                    task.setText(3, source[2])
         output = ByteArrayOutputStream()
         MSPDIWriter().write(document, output)
         return str(output.toString("UTF-8"))

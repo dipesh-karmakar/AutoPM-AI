@@ -83,9 +83,37 @@ the MCP tools
 `propose_jira_tickets` and `get_jira_tickets` can also be used. Nothing is written
 to Jira until a signed-in user approves the proposal. Created tickets are labelled
 `autopm`; a ticket with the same summary is not created twice.
+Creation status is restored when you return to the Jira tab. If the backend
+restarts during creation, check Jira and the creation history before retrying.
+Jira and Risk tables show total counts and scroll after approximately six rows.
 
 The token is stored encrypted; its key (`jira.key`) is kept in the document storage
 volume. Jira needs password sign-in to be enabled.
+
+## Project risks
+
+The **Risks** tab shows signals from your last Jira refresh: incomplete tickets
+that are overdue, due within seven calendar days, unassigned, or have a status
+or label named `blocked`. Signals are not automatically confirmed risks. Add
+them to the project risk register, or create a risk manually, and track its
+severity, evidence, owner, area, mitigation and status. Filter signals and the
+register by severity, owner or area. The charts show signal, registered-risk
+severity and schedule-comparison breakdowns; select a category to filter.
+Snapshot truncation and refresh time are
+shown; refresh Jira to update the signals.
+
+Plan vs actual compares the latest imported schedule's finish dates to Jira
+status, not a percent-complete estimate. Unlinked or unavailable tickets are
+unknown. Select a Jira ticket explicitly for an existing schedule task; links
+are specific to that schedule version and Jira site. Tickets newly created from
+the schedule are linked to their source tasks automatically; existing links are
+not overwritten and skipped duplicates are not inferred. Create a new preview
+if you import a different schedule before approval. For newly created tickets
+from a WBS, the app records their keys on their WBS items. WBS Project XML exports
+carry item and draft IDs in Text1 and Text2 and Jira keys in Text3. Import that
+XML into Schedule to link those tasks automatically. Existing tickets skipped by
+summary and old previews have no verified link; link them manually. Imported
+files without the IDs remain unlinked, and each user sees their own Jira snapshot.
 
 ## First development step
 

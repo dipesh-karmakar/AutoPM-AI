@@ -11,6 +11,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import WbsTab from "./WbsTab";
+import RisksTab from "./RisksTab";
 import GanttTab from "./GanttTab";
 import ProjectOverview from "./ProjectOverview";
 import ModelPanel from "./ModelPanel";
@@ -521,7 +522,8 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
         </div>
       )}
       {tab === "Jira" && <ProjectJira key={project.id} api={api} projectId={project.id} role={role} openSettings={openSettings} />}
-      {!["Overview", "Documents", "WBS", "Schedule", "Jira"].includes(tab) && (
+      {tab === "Risks" && <RisksTab key={project.id} api={api} projectId={project.id} role={role} />}
+      {!["Overview", "Documents", "WBS", "Schedule", "Jira", "Risks"].includes(tab) && (
         <section className="panel workspace-placeholder">
           <h2>{tab}</h2>
           <p>This project module will be added in the next implementation phase.</p>
