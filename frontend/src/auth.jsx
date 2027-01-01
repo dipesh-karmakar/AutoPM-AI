@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import LockedSetting from "./LockedSetting";
 
 const TOKEN_KEY = "autopm-token";
 let mode = "dev";
@@ -86,6 +87,7 @@ function JiraSettings({ apiUrl }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
 
   async function call(method, body) {
     const response = await fetch(`${apiUrl}/api/v1/jira`, {
@@ -111,6 +113,7 @@ function JiraSettings({ apiUrl }) {
     try {
       setConnection(await call(method, body));
       setMessage(done);
+      setEditing(false);
     } catch (err) {
       setError(err.message);
     }
@@ -123,23 +126,39 @@ function JiraSettings({ apiUrl }) {
     const values = Object.fromEntries(new FormData(form));
     if (!values.api_token) delete values.api_token;
     form.elements.api_token.value = "";
-    run("PUT", values, "Jira connected. Open the Jira page and press Refresh.");
+    run("PUT", values, "Jira connected. Open a project's Jira tab.");
   }
 
+  function disconnect() {
+    if (window.confirm("Disconnect Jira and delete the saved token and tickets?")) {
+      run("DELETE", undefined, "Jira disconnected.");
+    }
+  }
+
+  const locked = connection?.connected && !editing;
   return (
     <section className="panel">
       <h2>Jira connection</h2>
-      <p className="hint">Read-only, and only visible to you. Create a classic API token (without scopes) at{" "}
+      <p className="hint">Only visible to you. Tickets are created only after you approve them. Create a classic API token (without scopes) at{" "}
         <a href="https://id.atlassian.com/manage-profile/security/api-tokens" target="_blank" rel="noreferrer">Atlassian account settings</a>.</p>
-      {connection && (
-        <form onSubmit={save} key={connection.site_url || "new"}>
+      {locked && (
+        <LockedSetting title="Jira Cloud" badge="Connected"
+          details={[["Site", connection.site_url], ["Email", connection.email], ["API token", "••••••••"]]}>
+          <button className="secondary" type="button" onClick={() => { setEditing(true); setMessage(""); }}>Edit</button>
+          <button className="delete-document" type="button" disabled={busy} onClick={disconnect}>Disconnect</button>
+        </LockedSetting>
+      )}
+      {connection && !locked && (
+        <form onSubmit={save}>
           <label>Jira site URL<input name="site_url" type="url" required placeholder="https://yourname.atlassian.net" defaultValue={connection.site_url} /></label>
           <label>Jira email<input name="email" type="email" required autoComplete="off" defaultValue={connection.email} /></label>
           <label>API token<input name="api_token" type="password" required={!connection.connected} autoComplete="new-password"
-            placeholder={connection.connected ? "Saved; leave empty to keep it" : ""} /></label>
-          <button className="secondary" disabled={busy}>{connection.connected ? "Update" : "Connect"}</button>
-          {connection.connected && <button className="delete-document" type="button" disabled={busy}
-            onClick={() => run("DELETE", undefined, "Jira disconnected.")}>Disconnect</button>}
+            placeholder={connection.connected ? "Leave empty to keep the saved token" : ""} /></label>
+          <div className="agent-buttons">
+            <button className="primary" disabled={busy}>{connection.connected ? "Save changes" : "Connect"}</button>
+            {connection.connected && <button className="secondary" type="button" disabled={busy}
+              onClick={() => { setEditing(false); setError(""); }}>Cancel</button>}
+          </div>
         </form>
       )}
       {error && <p className="alert" role="alert">{error}</p>}

@@ -242,9 +242,9 @@ export default function GanttTab({ api, projectId, canEdit }) {
         <div><p className="eyebrow">PROJECT SCHEDULE</p><h2>Gantt chart</h2></div>
         <span className="status">READ ONLY</span>
       </div>
-      <p className="hint">Import a Microsoft Project .mpp file as a separate schedule version. The original file is not stored; imported dates, durations, dependencies, progress and costs are not recalculated.</p>
+      <p className="hint">Import a Microsoft Project .mpp or Project XML file as a separate schedule version. The original file is not stored; imported dates, durations, dependencies, progress and costs are not recalculated.</p>
       {canEdit && <form className="gantt-import" onSubmit={importFile}>
-        <label>Microsoft Project file<input type="file" accept=".mpp" disabled={loading || importing}
+        <label>Microsoft Project file<input type="file" accept=".mpp,.xml" disabled={loading || importing}
           onChange={(event) => setFile(event.target.files[0] || null)} required /></label>
         <button className="secondary" type="submit" disabled={!file || loading || importing}>{importing ? "Importing..." : "Import schedule"}</button>
       </form>}

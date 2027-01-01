@@ -1,4 +1,6 @@
 import React, { useState } from "react";
+import LockedSetting from "./LockedSetting";
+import { authHeaders } from "./auth";
 
 export default function ModelPanel({ apiUrl, projectId, canImport, models, providers, model, setModel, modelsLoading, modelError, setModelError, loadModels, disabled }) {
   const [modelFile, setModelFile] = useState(null);
@@ -36,7 +38,8 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
       if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Invalid provider settings.");
       setProviderKey("");
       await loadModels(`online/${providerId}/${providerModel.trim()}`);
-      setProviderMessage("Provider settings saved for this project.");
+      setProviderId("");
+      setProviderMessage("Provider settings saved and locked.");
     } catch (err) {
       setModelError(err.message);
     } finally {
@@ -44,7 +47,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
     }
   }
 
-  async function removeProvider() {
+  async function removeProvider(providerId) {
     if (!window.confirm("Remove this project's API key and model settings? A server-wide provider may still be available.")) return;
     setModelError("");
     setProviderMessage("");
@@ -58,6 +61,7 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
         throw new Error(typeof data.detail === "string" ? data.detail : "Could not remove provider settings.");
       }
       setProviderKey("");
+      setProviderId("");
       await loadModels();
       setProviderMessage("Project provider settings removed.");
     } catch (err) {
@@ -132,28 +136,40 @@ export default function ModelPanel({ apiUrl, projectId, canImport, models, provi
       <details className="model-import">
         <summary>Online provider setup</summary>
         <p className="hint">Project keys are stored unencrypted in the database, shared with project members, and intended for development only. Use a trusted local connection. Provider charges and data policies apply; document search still uses local Ollama embeddings.</p>
-        {providers.map((provider) => <p className="hint" key={provider.id}>{provider.label}: {provider.configured ? `Configured (${provider.source === "project" ? "project" : "server-wide"})` : "Not configured"}</p>)}
+        {providers.map((provider) => provider.configured ? (
+          <LockedSetting key={provider.id} title={provider.label} badge={provider.source === "project" ? "Project key" : "Server-wide"}
+            details={[["Model", provider.model || "-"], ["API key", "••••••••"]]}>
+            {canImport && provider.editable && providerId !== provider.id && <>
+              <button className="secondary" type="button" disabled={disabled || savingProvider} onClick={() => chooseProvider(provider.id)}>Edit</button>
+              {provider.source === "project" && <button className="delete-document" type="button" disabled={disabled || savingProvider}
+                onClick={() => removeProvider(provider.id)}>Remove key</button>}
+            </>}
+          </LockedSetting>
+        ) : (
+          <div className="locked-setting empty" key={provider.id}>
+            <div className="locked-heading">
+              <strong>{provider.label}</strong>
+              {canImport && provider.editable
+                ? <button className="secondary" type="button" disabled={disabled || savingProvider} onClick={() => chooseProvider(provider.id)}>Set up</button>
+                : <span className="hint">Not configured</span>}
+            </div>
+          </div>
+        ))}
         {selectedProvider?.id === "openrouter" && <p className="hint">OpenRouter sends content to an upstream model provider. Choose a model that supports JSON output in the <a href="https://openrouter.ai/models" target="_blank" rel="noreferrer">model catalog</a> and enter its full ID, for example <code>google/gemini-3.5-flash-lite</code>.</p>}
         {selectedProvider?.id === "mistral" && <p className="hint">Create an API key in <a href="https://console.mistral.ai/api-keys" target="_blank" rel="noreferrer">Mistral AI</a> and choose a chat model that supports JSON output. Model access and pricing depend on your account.</p>}
-        {canImport && providers.some((provider) => provider.editable) ? (
+        {canImport && providers.some((provider) => provider.editable) ? (selectedProvider &&
           <form onSubmit={saveProvider}>
             <div className="import-fields">
-              <label>Provider
-                <select value={providerId} onChange={(event) => chooseProvider(event.target.value)} disabled={disabled || savingProvider} required>
-                  <option value="">Select a provider</option>
-                  {providers.map((provider) => <option value={provider.id} key={provider.id}>{provider.label}</option>)}
-                </select>
-              </label>
-              <label>Model ID
-                <input value={providerModel} onChange={(event) => setProviderModel(event.target.value)} disabled={!providerId || disabled || savingProvider} maxLength={180} required />
+              <label>Model ID for {selectedProvider.label}
+                <input value={providerModel} onChange={(event) => setProviderModel(event.target.value)} disabled={disabled || savingProvider} maxLength={180} required />
               </label>
               <label>API key
-                <input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} disabled={!providerId || disabled || savingProvider} required={selectedProvider?.source !== "project"} />
+                <input type="password" autoComplete="off" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} disabled={disabled || savingProvider} required={selectedProvider.source !== "project"} />
               </label>
             </div>
-            {selectedProvider?.source === "project" && <p className="hint">Leave the API key blank to keep the existing key.</p>}
-            <button type="submit" className="secondary" disabled={!providerId || disabled || savingProvider}>{savingProvider ? "Saving..." : "Save provider"}</button>
-            {selectedProvider?.source === "project" && <button type="button" className="secondary" onClick={removeProvider} disabled={disabled || savingProvider}>Remove project key</button>}
+            {selectedProvider.source === "project" && <p className="hint">Leave the API key blank to keep the existing key.</p>}
+            <button type="submit" className="secondary" disabled={disabled || savingProvider}>{savingProvider ? "Saving..." : "Save provider"}</button>
+            <button type="button" className="secondary" onClick={() => chooseProvider("")} disabled={savingProvider}>Cancel</button>
           </form>
         ) : <p className="hint">{canImport ? "In-app key storage is available only in development mode." : "Only project admins can change provider settings."}</p>}
         {providerMessage && <p className="hint" role="status">{providerMessage}</p>}

@@ -1,13 +1,23 @@
 """Jira connection and read-only ticket refresh, with a fake Jira."""
 
 import httpx
+import pytest
 
 from test_projects import client  # noqa: F401  (also sets up the test database)
 from app.config import settings
 from app.database import SessionLocal
-from app.models import JiraConnection
+from app.models import AgentAction, JiraConnection, ProjectSchedule, UserCredential, WBSDraft
 
 SITE = "https://demo.atlassian.net"
+
+
+@pytest.fixture(autouse=True)
+def remove_account():
+    """Other tests expect that no password account exists yet."""
+    yield
+    with SessionLocal() as db:
+        db.query(UserCredential).delete()
+        db.commit()
 
 
 def sign_in(monkeypatch):
@@ -63,3 +73,85 @@ def test_connect_refresh_and_disconnect(tmp_path, monkeypatch):
 
     assert client.delete("/api/v1/jira", headers=headers).status_code == 204
     assert client.get("/api/v1/jira", headers=headers).json()["connected"] is False
+
+
+def test_tickets_are_created_only_after_approval(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "document_storage", str(tmp_path / "documents"))
+    created = []
+
+    def fake_get(url, params=None, **kwargs):
+        if "createmeta" in url:
+            body = {"issueTypes": [{"name": "Epic"}, {"name": "Story"}, {"name": "Task"},
+                                   {"name": "Sub-task", "subtask": True}]}
+        elif "jql" in (params or {}) and "labels" in params["jql"]:
+            body = {"issues": [{"key": f"BCM-{number}", "fields": {"summary": fields["summary"]}}
+                               for number, fields in enumerate(created, 1)]}
+        else:
+            body = {"issues": []}
+        return httpx.Response(200, json=body, request=httpx.Request("GET", url))
+
+    def fake_post(url, json=None, **kwargs):
+        request = httpx.Request("POST", url)
+        if "priority" in json["fields"]:
+            return httpx.Response(400, json={"errors": {"priority": "not on screen"}}, request=request)
+        created.append(json["fields"])
+        return httpx.Response(201, json={"key": f"BCM-{len(created)}"}, request=request)
+
+    monkeypatch.setattr("app.jira.httpx.get", fake_get)
+    monkeypatch.setattr("app.jira.httpx.post", fake_post)
+    headers = sign_in(monkeypatch)
+    client.put("/api/v1/jira", headers=headers,
+               json={"site_url": SITE, "email": "me@example.com", "api_token": "t"})
+    project_id = client.post("/api/v1/projects", headers=headers, json={"name": "Ticket project"}).json()["id"]
+    base = f"/api/v1/projects/{project_id}"
+    with SessionLocal() as db:
+        db.add(ProjectSchedule(project_id=project_id, import_filename="plan.xml", tasks=[
+            {"uid": 1, "name": "Design", "summary": True},
+            {"uid": 2, "parent_uid": 1, "name": "Architecture", "finish": "2027-02-01T17:00"},
+        ]))
+        db.commit()
+    body = {"from_schedule": True}
+    assert client.post(f"{base}/jira/proposals", headers=headers, json=body).status_code == 409
+    assert client.put(f"{base}/jira", headers=headers, json={"project_key": 'X" OR 1'}).status_code == 422
+    client.put(f"{base}/jira", headers=headers, json={"project_key": "BCM"})
+
+    action = client.post(f"{base}/jira/proposals", headers=headers, json=body).json()
+    assert created == []
+    result = client.post(f"{base}/agent/actions/{action['id']}/approve", headers=headers).json()["result"]
+    assert "Created 2" in result and "priority" in result
+    assert [item["summary"] for item in created] == ["Design", "Architecture"]
+    assert created[1]["parent"] == {"key": "BCM-1"} and created[1]["duedate"] == "2027-02-01"
+
+    again = client.post(f"{base}/jira/proposals", headers=headers, json=body).json()
+    result = client.post(f"{base}/agent/actions/{again['id']}/approve", headers=headers).json()["result"]
+    assert "Skipped 2" in result and len(created) == 2
+
+    mcp = client.post("/api/v1/auth/tokens", headers=headers, json={"name": "mcp"}).json()["token"]
+    with SessionLocal() as db:
+        draft = WBSDraft(project_id=project_id, model="test", documents=[], sources=[], items=[
+            {"id": "a", "parent_id": None, "title": "Software"},
+            {"id": "b", "parent_id": "a", "title": "Coding"},
+            {"id": "c", "parent_id": "b", "title": "Review"},
+            {"id": "d", "parent_id": None, "title": "Release"},
+        ])
+        db.add(draft)
+        db.commit()
+        draft_id = draft.id
+    client.post(f"{base}/jira/proposals", headers=headers, json=body)
+    client.post(f"{base}/jira/proposals", headers=headers, json={"wbs_draft_id": draft_id})
+    view = client.get(f"{base}/jira", headers=headers).json()
+    assert [(item["type"], item["summary"], item["parent"]) for item in view["preview"]["tickets"]] == [
+        ("Epic", "Software", None), ("Story", "Coding", "Software"), ("Task", "Review", "Coding"),
+        ("Epic", "Release", None)]
+    assert "WBS test" in view["preview"]["source"]
+    with SessionLocal() as db:
+        assert db.query(AgentAction).filter_by(project_id=project_id, status="pending").count() == 1
+    assert view["history"][0]["source"] == "Project schedule"
+    mcp_headers = {"Authorization": f"Bearer {mcp}"}
+    action = client.post(f"{base}/jira/proposals", headers=mcp_headers, json=body).json()
+    assert len(created) == 2
+
+    action = client.post(f"{base}/jira/proposals", headers=headers, json={"wbs_draft_id": draft_id}).json()
+    client.post(f"{base}/agent/actions/{action['id']}/approve", headers=headers)
+    assert [item["issuetype"]["name"] for item in created[2:]] == ["Epic", "Epic", "Story", "Sub-task"]
+    assert created[-1]["parent"] == {"key": "BCM-5"}

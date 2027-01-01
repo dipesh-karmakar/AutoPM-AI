@@ -203,6 +203,13 @@ class JiraConnection(Base):
     fetched_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class JiraProjectLink(Base):
+    __tablename__ = "jira_project_links"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    project_key: Mapped[str] = mapped_column(String(50))
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_value)

@@ -15,7 +15,7 @@ import GanttTab from "./GanttTab";
 import ProjectOverview from "./ProjectOverview";
 import ModelPanel from "./ModelPanel";
 import AgentPanel from "./AgentPanel";
-import JiraPage from "./JiraPage";
+import ProjectJira from "./ProjectJira";
 import useAiOperation from "./useAiOperation";
 import { AuthGate, Settings, authHeaders, signOutIfExpired } from "./auth";
 import "./styles.css";
@@ -408,8 +408,8 @@ function DocumentsTab({ projectId, documents, selectedFile, setSelectedFile, upl
   );
 }
 
-function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, setWbsDirty }) {
-  const tabs = ["Overview", "Documents", "WBS", "Schedule", "Risks", "Reports"];
+function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSelectedFile, uploadDocument, searchText, setSearchText, searchDocuments, searchResults, searchStatus, searchedText, canDelete, canImport, deleteDocument, deletingDocumentId, setWbsDirty, role, openSettings }) {
+  const tabs = ["Overview", "Documents", "WBS", "Schedule", "Jira", "Risks", "Reports"];
   const [documentsOpenedFor, setDocumentsOpenedFor] = useState(null);
   const [wbsOpenedFor, setWbsOpenedFor] = useState(null);
   const [scheduleOpenedFor, setScheduleOpenedFor] = useState(null);
@@ -520,7 +520,8 @@ function ProjectWorkspace({ project, tab, setTab, documents, selectedFile, setSe
           <GanttTab key={project.id} api={api} projectId={project.id} canEdit={canDelete} />
         </div>
       )}
-      {tab !== "Overview" && tab !== "Documents" && tab !== "WBS" && tab !== "Schedule" && (
+      {tab === "Jira" && <ProjectJira key={project.id} api={api} projectId={project.id} role={role} openSettings={openSettings} />}
+      {!["Overview", "Documents", "WBS", "Schedule", "Jira"].includes(tab) && (
         <section className="panel workspace-placeholder">
           <h2>{tab}</h2>
           <p>This project module will be added in the next implementation phase.</p>
@@ -708,7 +709,6 @@ function App() {
           <button className={activePage === "Command Centre" ? "active" : ""} onClick={() => navigate("Command Centre")}>Command Centre</button>
           <button className={activePage === "Projects" ? "active" : ""} onClick={() => navigate("Projects")}>Projects</button>
           <button className={activePage === "AI Assistant" ? "active" : ""} onClick={() => navigate("AI Assistant")}>AI Assistant</button>
-          <button className={activePage === "Jira" ? "active" : ""} onClick={() => navigate("Jira")}>Jira</button>
           <button className={activePage === "Settings" ? "active" : ""} onClick={() => navigate("Settings")}>Settings</button>
         </nav>
         <div className="profile"><span className="avatar">{me?.user?.display_name?.[0]?.toUpperCase() || "D"}</span><div><strong>{me?.user?.display_name || "Loading..."}</strong><small>Development workspace</small></div></div>
@@ -756,13 +756,14 @@ function App() {
             deleteDocument={deleteDocument}
             deletingDocumentId={deletingDocumentId}
             setWbsDirty={setWbsDirty}
+            role={me?.projects?.find((project) => project.id === selectedProject.id)?.role}
+            openSettings={() => navigate("Settings")}
           />
         )}
         {activePage === "Settings" && <Settings apiUrl={API_URL} projects={projects.filter((project) =>
           me?.projects?.find((item) => item.id === project.id)?.role === "admin"
         )} />}
         {activePage === "AI Assistant" && <AgentPanel api={api} projects={projects} onChanged={load} />}
-        {activePage === "Jira" && <JiraPage api={api} openSettings={() => navigate("Settings")} />}
       </main>
     </div>
   );

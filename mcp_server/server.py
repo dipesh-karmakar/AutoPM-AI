@@ -114,6 +114,29 @@ async def get_schedule(ctx: Context, project_id: str, schedule_id: str) -> dict:
     return await call(ctx, "GET", f"{project_path(project_id)}/schedules/{segment(schedule_id)}")
 
 
+@server.tool()
+async def get_jira_tickets(ctx: Context, project_id: str) -> dict:
+    """Read the project's Jira tickets, as last refreshed by you."""
+    return await call(ctx, "GET", f"{project_path(project_id)}/jira")
+
+
+@server.tool()
+async def propose_jira_tickets(
+    ctx: Context, project_id: str, tickets: list[dict] | None = None, from_schedule: bool = False,
+    include_risk_tests: bool = False, wbs_draft_id: str | None = None,
+) -> dict:
+    """Propose new Jira tickets. Nothing is created until you approve the proposal in the AutoPM-AI app.
+
+    Each ticket has summary, and optionally type (Epic, Task, Story, Bug), description, due (YYYY-MM-DD),
+    priority (Highest to Lowest), labels, and parent (summary of another ticket in the same proposal:
+    an Epic for a Story, a Story for a Task).
+    """
+    return await call(ctx, "POST", f"{project_path(project_id)}/jira/proposals", json={
+        "tickets": tickets or [], "from_schedule": from_schedule, "include_risk_tests": include_risk_tests,
+        "wbs_draft_id": wbs_draft_id,
+    })
+
+
 if __name__ == "__main__":
     server.run(
         "streamable-http", host="0.0.0.0", port=8001, stateless_http=True,

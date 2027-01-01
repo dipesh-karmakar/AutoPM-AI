@@ -1166,9 +1166,10 @@ def test_wbs_generation_processes_scope_batches_and_uses_supporting_sources(monk
     assert all(term in " ".join(observed) for term in ["Build telemetry", "Verify telemetry", "Release telemetry"])
     assert [doc["id"] for doc in docs] == ["scope", "support"]
     assert {source["document_id"] for source in sources} == {"scope", "support"}
-    assert len(items) == 4
-    assert items[2]["dependencies"] == ["Delivery / Work 1"]
-    assert items[1]["effort_days"] == 2
+    assert len(items) == 5
+    assert [item["parent_id"] for item in items] == [None, items[0]["id"], *[items[1]["id"]] * 3]
+    assert items[3]["dependencies"] == ["Delivery / Work 1"]
+    assert items[2]["effort_days"] == 2
 
 
 @pytest.mark.parametrize(("model", "expected"), [
@@ -1273,9 +1274,9 @@ def test_online_wbs_batches_run_concurrently_and_keep_sources(monkeypatch):
             _, sources, items = generate_wbs(scope, [], operation.model, db)
     finally:
         ai_operations.release(operation)
-    assert [item["title"] for item in items[1:]] == ["Work 0", "Work 1", "Work 2"]
+    assert [item["title"] for item in items[2:]] == ["Work 0", "Work 1", "Work 2"]
     assert len(sources) == 3
-    assert [item["source_ids"] for item in items[1:]] == [["S1"], ["S2"], ["S3"]]
+    assert [item["source_ids"] for item in items[2:]] == [["S1"], ["S2"], ["S3"]]
 
 
 @pytest.mark.parametrize("stop", [True, False])
@@ -1383,9 +1384,9 @@ def test_wbs_generation_splits_saturated_passages(monkeypatch):
         _, sources, items = generate_wbs(scope, [], "local:one", db)
     assert len(seen) == 3
     assert seen[1] + seen[2] == seen[0]
-    assert len(items) == 13
+    assert len(items) == 14
     assert len(sources) == 1
-    assert all(item["source_ids"] == [sources[0]["id"]] for item in items[1:])
+    assert all(item["source_ids"] == [sources[0]["id"]] for item in items[2:])
 
 
 def test_wbs_saturated_single_word_fails_without_recursive_calls(monkeypatch):
@@ -1531,7 +1532,7 @@ def test_wbs_versions_editing_access_and_deleted_sources(tmp_path, monkeypatch):
     assert saved.json()["revision"] == 2
     assert client.put(detail_path, headers=owner, json=edit).status_code == 409
     forged = saved.json()
-    forged["items"][1]["source_ids"] = []
+    forged["items"][2]["source_ids"] = []
     assert client.put(detail_path, headers=owner,
                       json={"revision": forged["revision"], "items": forged["items"]}).status_code == 422
     with monkeypatch.context() as broken_source:
@@ -1555,7 +1556,7 @@ def test_wbs_versions_editing_access_and_deleted_sources(tmp_path, monkeypatch):
     large_save = client.put(detail_path, headers=owner,
                             json={"revision": unchanged["revision"], "items": unchanged["items"] + extra_items})
     assert large_save.status_code == 200, large_save.text
-    assert len(large_save.json()["items"]) == 1002
+    assert len(large_save.json()["items"]) == 1003
     assert client.delete(f"/api/v1/projects/{project_id}/documents/{scope}", headers=owner).status_code == 204
     after_delete = client.get(detail_path, headers=owner).json()
     assert any(not source["available"] and source["text"] is None for source in after_delete["sources"])
@@ -1902,7 +1903,7 @@ def test_schedule_import_preserves_project_fields_and_is_project_scoped(monkeypa
     second = client.post(f"{path}/import", headers=owner, files=upload)
     assert second.status_code == 201 and second.json()["id"] != imported["id"]
     assert client.post(f"{path}/import", headers=owner, files={"file": ("bad.mpp", b"bad")}).status_code == 422
-    assert client.post(f"{path}/import", headers=owner, files={"file": ("bad.xml", xml)}).status_code == 422
+    assert client.post(f"{path}/import", headers=owner, files={"file": ("bad.txt", xml)}).status_code == 422
     monkeypatch.setattr(settings, "max_document_size_mb", 0)
     assert client.post(f"{path}/import", headers=owner, files=upload).status_code == 422
     assert len(client.get(path, headers=owner).json()) == 2

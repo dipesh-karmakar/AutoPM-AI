@@ -10,6 +10,7 @@ import hashlib
 import logging
 import os
 import uuid
+from datetime import date
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import asdict
 from io import BytesIO
@@ -40,6 +41,7 @@ from app.models import AgentAction, AuditEvent, Document, DocumentSemanticIndex,
 from app.ollama_service import import_model, list_models
 from app.online_ai_service import PROVIDERS, OnlineAIError, online_models, provider_configs, provider_status, use_provider_configs
 from app.schedule_import_service import import_schedule
+from app.wbs_export_service import project_xml
 from app.wbs_import_service import import_wbs
 from app.wbs_service import generate_wbs
 from app.schemas import (
@@ -78,6 +80,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AutoPM AI", version="0.1.0", lifespan=lifespan)
 app.include_router(local_auth.router)
 app.include_router(jira.router)
+app.include_router(jira.project_router)
 logger = logging.getLogger(__name__)
 app.add_middleware(
     CORSMiddleware,
@@ -627,9 +630,13 @@ def ask_agent(
             validate_ai_model(payload.model, payload.allow_external)
             history = ProjectChatHistory(db, user_id, project_id, "agent")
             answer = run_agent(payload.message, history.messages, payload.model,
-                               project_tools(db, project_id, role, proposals))
+                               project_tools(db, project_id, role, proposals, user_id))
             with operation.commit_guard():
                 history.add_turn(payload.message, answer, [], "agent")
+                previews = [item for item in proposals if item["tool"] == "create_jira_tickets"]
+                if previews:
+                    jira.replace_previews(db, user_id, project_id)
+                    proposals = [item for item in proposals if item not in previews[:-1]]
                 actions = [AgentAction(user_id=user_id, project_id=project_id, **proposal) for proposal in proposals]
                 db.add_all(actions)
                 audit(db, identity, request, "agent.message", project_id, "success", organization_id, project_id)
@@ -677,6 +684,12 @@ def claim_agent_action(db, project_id, action_id, identity, status):
 def execute_agent_action(action, project_id, request, db, identity):
     """Uses the normal endpoints, so their role checks, validation and audit apply."""
     arguments = action.arguments
+    if action.tool == "create_jira_tickets":
+        # An MCP token can propose, but only a signed-in person can approve writing to Jira.
+        if identity.token_kind != "session":
+            raise HTTPException(status_code=403, detail="Sign in to the application to approve Jira tickets.")
+        user = jira.member(db, identity, project_id, {"member", "manager", "admin"})
+        return jira.create_tickets(db, user, arguments)
     if action.tool == "update_project":
         update_project(project_id, ProjectUpdate(**arguments), request, db, identity)
         return "Project updated."
@@ -817,6 +830,21 @@ def read_wbs_draft(
 ):
     require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
     return wbs_detail(get_wbs_draft(db, project_id, draft_id), db)
+
+
+@app.get("/api/v1/projects/{project_id}/wbs/drafts/{draft_id}/project-xml")
+def export_wbs_draft(
+    project_id: str,
+    draft_id: str,
+    start: date,
+    db: Session = Depends(get_db),
+    identity: Identity = Depends(get_identity),
+):
+    require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
+    draft = get_wbs_draft(db, project_id, draft_id)
+    if not 1990 <= start.year <= 2100:
+        raise HTTPException(status_code=422, detail="Choose a start date between 1990 and 2100.")
+    return {"filename": f"wbs-{start}.xml", "content": project_xml(draft.items, start, f"WBS {start}")}
 
 
 @app.post("/api/v1/projects/{project_id}/wbs/drafts", response_model=WBSDraftOut, status_code=201)

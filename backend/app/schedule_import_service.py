@@ -5,7 +5,7 @@ import os
 
 import jpype
 
-from app.wbs_import_service import read_project_file, start_jvm
+from app.wbs_import_service import check_project_file, read_project_file, start_jvm
 
 
 def number(value, field):
@@ -82,14 +82,12 @@ def schedule_tasks(project):
 
 
 def import_schedule(file, filename):
-    if os.path.splitext(filename)[1].lower() != ".mpp":
-        raise ValueError("Choose a native Microsoft Project .mpp file.")
-    signature = file.read(8)
-    file.seek(0)
-    if signature != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        raise ValueError("The file is not a valid native Microsoft Project .mpp file.")
+    extension = os.path.splitext(filename)[1].lower()
+    if extension not in {".mpp", ".xml"}:
+        raise ValueError("Choose a Microsoft Project .mpp or Project XML file.")
+    check_project_file(file, extension)
     start_jvm()
     try:
-        return schedule_tasks(read_project_file(file, ".mpp"))
+        return schedule_tasks(read_project_file(file, extension))
     finally:
         jpype.java.lang.Thread.detach()

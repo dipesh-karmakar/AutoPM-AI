@@ -6,6 +6,7 @@ import anthropic
 import httpx
 import ollama
 import openai
+from fastapi import HTTPException
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
@@ -16,9 +17,11 @@ from sqlalchemy.orm import Session
 
 from app.ai_chain import local_chat_model
 from app.ai_operations import check_cancelled, run_cancellable
+from app.jira import create_proposal, project_issues
 from app.knowledge_service import find_passages
-from app.models import Document, Project, ProjectSchedule, WBSDraft
+from app.models import Document, JiraProjectLink, Project, ProjectSchedule, WBSDraft
 from app.online_ai_service import PROVIDERS, OnlineAIError, configs_in_use
+from app.schemas import TicketDraft, TicketProposal
 
 MAX_OUTPUT_TOKENS = 1500
 MAX_TOOL_CHARS = 6000
@@ -82,7 +85,8 @@ def as_text(value) -> str:
     return text if len(text) <= MAX_TOOL_CHARS else text[:MAX_TOOL_CHARS] + " [truncated]"
 
 
-def project_tools(db: Session, project_id: str, role: str, proposals: list[dict]) -> list[StructuredTool]:
+def project_tools(db: Session, project_id: str, role: str, proposals: list[dict],
+                  user_id: str) -> list[StructuredTool]:
     def get_project() -> str:
         """Get the project's name, customer, status and confidentiality."""
         project = db.get(Project, project_id)
@@ -178,9 +182,37 @@ def project_tools(db: Session, project_id: str, role: str, proposals: list[dict]
                                            "changes": changes, "before": before},
                        summary, {"member", "manager", "admin"})
 
+    def get_jira_tickets() -> str:
+        """Get the Jira tickets of this project, as last refreshed by the user."""
+        link = db.get(JiraProjectLink, project_id)
+        if link is None:
+            return "No Jira project is linked."
+        keys = ("key", "summary", "status", "priority", "assignee", "due", "labels")
+        return as_text([{key: item.get(key) for key in keys} for item in project_issues(db, user_id, link.project_key)])
+
+    def propose_jira(request: TicketProposal) -> str:
+        try:
+            proposal = create_proposal(db, project_id, request)
+        except HTTPException as error:
+            return error.detail
+        return propose(proposal["tool"], proposal["arguments"], proposal["summary"], {"member", "manager", "admin"})
+
+    def propose_jira_tickets(tickets: list[TicketDraft]) -> str:
+        """Propose creating specific new Jira tickets."""
+        return propose_jira(TicketProposal(tickets=tickets))
+
+    def propose_jira_tickets_from_schedule(include_risk_tests: bool = False) -> str:
+        """Propose Jira Epics, Stories and Tasks from the schedule, optionally with sample risk tickets."""
+        return propose_jira(TicketProposal(from_schedule=True, include_risk_tests=include_risk_tests))
+
+    def propose_jira_tickets_from_wbs(draft_id: str) -> str:
+        """Propose Jira Epics, Stories and Tasks from one WBS draft. Use list_wbs_drafts for the ID."""
+        return propose_jira(TicketProposal(wbs_draft_id=draft_id))
+
     return [StructuredTool.from_function(function) for function in (
         get_project, list_documents, search_documents, list_wbs_drafts, get_wbs_draft, get_schedule,
         propose_project_update, propose_document, propose_wbs_item_update,
+        get_jira_tickets, propose_jira_tickets, propose_jira_tickets_from_schedule, propose_jira_tickets_from_wbs,
     )]
 
 

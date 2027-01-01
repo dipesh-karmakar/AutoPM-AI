@@ -70,9 +70,19 @@ LangSmith tracing is disabled.
 ## Jira tickets
 
 In **Settings → Jira connection**, enter your Jira Cloud site URL, email and a
-classic API token (without scopes). Open **Jira** and press **Refresh** to load
-ticket status, charts and a searchable list. Access is read-only, each user sees
-only their own tickets, and up to 2000 recently updated tickets are kept.
+classic API token (without scopes). Saved settings stay locked until you choose
+**Edit**. Then open a project's **Jira** tab, link it to a Jira project (manager
+or admin), and press **Refresh tickets** for status, charts and a searchable list.
+Each user sees only the tickets their own account can access.
+
+**Create tickets** previews Epics, Stories and Tasks from the project schedule or
+a chosen WBS draft (level 1 → Epic, level 2 → Story, deeper lowest-level items →
+Task, created as Jira Sub-tasks), plus optional `[TEST]` risk tickets (off by default). Only one preview waits at a time,
+and the tab lists which source was used for created tickets. The AI Assistant and
+the MCP tools
+`propose_jira_tickets` and `get_jira_tickets` can also be used. Nothing is written
+to Jira until a signed-in user approves the proposal. Created tickets are labelled
+`autopm`; a ticket with the same summary is not created twice.
 
 The token is stored encrypted; its key (`jira.key`) is kept in the document storage
 volume. Jira needs password sign-in to be enabled.
@@ -249,8 +259,14 @@ Provider data handling and billing policies apply. Local Ollama embeddings are
 still required for document chat and supporting-document search. Stopping an
 online request closes the app's connection, but the provider may continue
 processing or charge for it.
+**Save MS Project file** on the WBS page downloads the saved draft as Project XML
+with draft dates (Monday–Friday, effort or 1 day, no AI); import it on the
+Schedule page, which accepts `.mpp` and `.xml`.
+
+Generated WBS drafts are structured as Epic → Story → Task, and the WBS table
+labels each row. Imported files keep their own outline and are labelled by level.
 In the app, online WBS generation processes up to three scope batches concurrently. This can
-reduce waiting time but may increase provider rate-limit errors, and workstream
+reduce waiting time but may increase provider rate-limit errors, and Epic and Story
 grouping can differ from sequential generation. All scope text is still processed.
 OpenRouter WBS requests allow up to 8,192 output tokens per scope or dependency
 batch, including any reasoning tokens counted by the model. The higher limit

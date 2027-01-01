@@ -8,7 +8,7 @@
 
 from datetime import datetime
 from typing import Literal
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
 
 
 class OrganizationOut(BaseModel):
@@ -192,6 +192,35 @@ class JiraConnectionSave(BaseModel):
     site_url: str = Field(min_length=1, max_length=255)
     email: str = Field(min_length=3, max_length=255, pattern=r"^[^@\s]+@[^@\s]+$")
     api_token: SecretStr | None = Field(default=None, max_length=1000)
+
+
+class JiraProjectSave(BaseModel):
+    # Used inside a Jira query, so only real project keys are allowed.
+    project_key: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,49}$")
+
+
+class TicketDraft(BaseModel):
+    summary: str = Field(min_length=1, max_length=255)
+    type: Literal["Epic", "Task", "Story", "Bug"] = "Task"
+    description: str = Field(default="", max_length=5000)
+    due: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    priority: Literal["Highest", "High", "Medium", "Low", "Lowest"] | None = None
+    labels: list[str] = Field(default_factory=list, max_length=10)
+    parent: str | None = Field(
+        default=None, validation_alias=AliasChoices("parent", "epic"),
+        description="Summary of the parent in the same proposal: an Epic for a Story, a Story for a Task")
+
+    @field_validator("labels")
+    @classmethod
+    def labels_without_spaces(cls, values):
+        return [value.strip().replace(" ", "-")[:100] for value in values if value.strip()]
+
+
+class TicketProposal(BaseModel):
+    tickets: list[TicketDraft] = Field(default_factory=list, max_length=60)
+    from_schedule: bool = False
+    wbs_draft_id: str | None = Field(default=None, max_length=36)
+    include_risk_tests: bool = False
 
 
 class AIOperationCreate(BaseModel):

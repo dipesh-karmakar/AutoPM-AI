@@ -18,16 +18,17 @@ function editableDraft(draft) {
   };
 }
 
-function newItem(parentId) {
+function newItem(parentId, type) {
   return {
-    id: crypto.randomUUID(), parent_id: parentId, title: parentId ? "New work package" : "New workstream",
+    id: crypto.randomUUID(), parent_id: parentId, title: `New ${type}`,
     description: "", owner: "", effort_days: null, dependencies: [], dependenciesText: "",
     source_ids: [], source_ref: null, user_edited: true,
   };
 }
 
-function WbsItemEditor({ item, number, depth, sources, parentOptions, imported, canEdit, busy, onChange, onAddChild, onRemove }) {
+function WbsItemEditor({ item, number, depth, type, sources, parentOptions, imported, canEdit, busy, onChange, onAddChild, onRemove }) {
   const [open, setOpen] = useState(false);
+  const childType = { Project: "Epic", Epic: "Story", Story: "Task" }[type];
   return (
     <>
       <tr className={item.parent_id ? "" : "wbs-workstream-row"}>
@@ -36,10 +37,11 @@ function WbsItemEditor({ item, number, depth, sources, parentOptions, imported, 
           <div className="wbs-title-cell" style={{ paddingLeft: `${Math.min(depth, 6) * 16}px` }}>
             <input aria-label={`Title for ${number}`} value={item.title} disabled={!canEdit || busy}
               onChange={(event) => onChange("title", event.target.value)} />
-            {(item.source_ref || item.user_edited) && <div className="wbs-cell-meta">
+            <div className="wbs-cell-meta">
+              <span className={`wbs-type wbs-type-${type.toLowerCase()}`}>{type}</span>
               {item.source_ref && <span className="wbs-source-ref">{item.source_ref}</span>}
               {item.user_edited && <span className="wbs-edited">EDITED</span>}
-            </div>}
+            </div>
           </div>
         </td>
         <td><textarea aria-label={`Description for ${number}`} rows={2} value={item.description} disabled={!canEdit || busy}
@@ -54,8 +56,8 @@ function WbsItemEditor({ item, number, depth, sources, parentOptions, imported, 
         <td className="wbs-row-actions">
           <button type="button" className="secondary" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} details for ${number}`}
             onClick={() => setOpen(!open)}>{open ? "Close" : "Details"}</button>
-          {canEdit && <button type="button" className="secondary" disabled={busy} aria-label={`Add child to ${number}`}
-            onClick={onAddChild}>+ Child</button>}
+          {canEdit && childType && <button type="button" className="secondary" disabled={busy} aria-label={`Add ${childType} to ${number}`}
+            onClick={() => onAddChild(childType)}>+ {childType}</button>}
         </td>
       </tr>
       {open && <tr className="wbs-details-row"><td colSpan={7}><div className="wbs-editor">
@@ -109,6 +111,22 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
   const documentKey = JSON.stringify(readyDocuments.map((document) => document.id).sort());
   const base = `/api/v1/projects/${projectId}/wbs/drafts`;
   const busy = loading || generating || saving || importing;
+  const [startDate, setStartDate] = useState(() => new Date().toLocaleDateString("en-CA"));
+
+  async function saveProjectFile() {
+    setError("");
+    try {
+      const file = await api(`${base}/${draft.id}/project-xml?start=${startDate}`);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([file.content], { type: "application/xml" }));
+      link.download = file.filename;
+      link.click();
+      URL.revokeObjectURL(link.href);
+      setNotice(`Saved ${file.filename}. Import it on the Schedule page.`);
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
 
   function clearDirty() {
     setDirty(false);
@@ -264,8 +282,8 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
     markDirty();
   }
 
-  function addItem(parentId) {
-    setDraft((current) => ({ ...current, items: [...current.items, newItem(parentId)] }));
+  function addItem(parentId, type) {
+    setDraft((current) => ({ ...current, items: [...current.items, newItem(parentId, type)] }));
     markDirty();
   }
 
@@ -299,6 +317,9 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
       stack.push([children[index], `${number}.${index + 1}`, depth + 1]);
     }
   }
+  // Same rule as Jira ticket creation: a single root above three more levels is the project.
+  const projectRoot = groups.length === 1 && rows.some((row) => row.depth >= 3) ? 1 : 0;
+  const typeOf = (depth) => depth < projectRoot ? "Project" : ["Epic", "Story", "Task"][Math.min(depth - projectRoot, 2)];
 
   function descendants(id) {
     const found = new Set();
@@ -407,6 +428,8 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
                 </select>
               </label>
               {canEdit && <button className="primary" type="button" disabled={!dirty || busy || draft.items.length === 0} onClick={save}>{saving ? "Saving..." : "Save changes"}</button>}
+              <label>Schedule start<input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} /></label>
+              <button className="secondary" type="button" disabled={dirty || busy || !startDate || draft.items.length === 0} onClick={saveProjectFile}>Save MS Project file</button>
             </div>
             {dirty && <p className="hint" role="status">Unsaved changes</p>}
             {draft.import_filename ? (
@@ -432,15 +455,15 @@ export default function WbsTab({ api, projectId, documents, canEdit, model, mode
                 </tr></thead>
                 <tbody>
                   {rows.map(({ item, number, depth }) => (
-                    <WbsItemEditor key={item.id} item={item} number={number} depth={depth} sources={sources}
+                    <WbsItemEditor key={item.id} item={item} number={number} depth={depth} type={typeOf(depth)} sources={sources}
                       parentOptions={parentOptions} imported={Boolean(draft.import_filename)} canEdit={canEdit} busy={busy}
                       onChange={(field, value) => changeItem(item.id, field, value)}
-                      onAddChild={() => addItem(item.id)} onRemove={() => removeItem(item)} />
+                      onAddChild={(type) => addItem(item.id, type)} onRemove={() => removeItem(item)} />
                   ))}
                 </tbody>
               </table>
             </div>
-            {canEdit && <button className="secondary wbs-add" type="button" disabled={busy} onClick={() => addItem(null)}>Add workstream</button>}
+            {canEdit && <button className="secondary wbs-add" type="button" disabled={busy} onClick={() => addItem(null, "Epic")}>Add Epic</button>}
           </>
         )}
       </section>

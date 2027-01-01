@@ -152,7 +152,7 @@ def start_jvm():
                 jpype.startJVM(convertStrings=True)
 
 
-def project_items(file, extension):
+def check_project_file(file, extension):
     if extension == ".xml":
         try:
             root = ElementTree.parse(file, forbid_dtd=True, forbid_entities=True, forbid_external=True).getroot()
@@ -167,6 +167,9 @@ def project_items(file, extension):
         if signature != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
             raise ValueError("The file is not a valid native Microsoft Project .mpp file.")
 
+
+def project_items(file, extension):
+    check_project_file(file, extension)
     start_jvm()
     try:
         return read_project_items(file, extension)
