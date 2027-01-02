@@ -29,6 +29,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://autopm:change-me@postgres:5432/autopm}
       DEV_AUTH: ${DEV_AUTH:-false}
       LANGSMITH_TRACING: "false"
+      LANGGRAPH_STRICT_MSGPACK: "true"
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
       OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}

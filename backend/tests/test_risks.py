@@ -18,7 +18,7 @@ def test_ai_analysis_covers_open_risks_and_is_private(monkeypatch):
             for item in json.loads(content)["risk_items"]
         ]})
 
-    monkeypatch.setattr(risk_analysis, "chat_completion", fake_completion)
+    monkeypatch.setattr("app.ai.graphs.risk_analysis.complete_text", fake_completion)
     monkeypatch.setattr(main, "validate_ai_model", lambda model, allow_external: None)
     owner = dev_headers("analysis-owner")
     project_id = client.post("/api/v1/projects", headers=owner, json={"name": "Analysis"}).json()["id"]
@@ -35,7 +35,7 @@ def test_ai_analysis_covers_open_risks_and_is_private(monkeypatch):
     assert [(item["title"], item["suggestion"]) for item in stored["items"]] == [("Supplier delay", "Escalate.")]
     assert client.get(f"{path}/analysis", headers=dev_headers("analysis-outsider")).status_code == 403
 
-    monkeypatch.setattr(risk_analysis, "chat_completion", lambda *args: "not json")
+    monkeypatch.setattr("app.ai.graphs.risk_analysis.complete_text", lambda *args: "not json")
     assert client.post(f"{path}/analysis", headers=owner, json={"model": "test"}).status_code == 503
     assert client.get(f"{path}/analysis", headers=owner).json()["analysis"]["status"] == "failed"
 

@@ -30,8 +30,10 @@ from app.agent import project_tools, run_agent
 from app.ai_operations import (
     OperationCancelled, OperationError, activate, begin, cancel, finish_cancelled, register, release,
 )
+from app.ai.contracts import WorkflowContext
+from app.ai.checkpointing import checkpointer_lifespan, configure_checkpointer
 from app.auth import Identity, get_identity
-from app.chat_graph import answer_with_graph
+from app.ai.graphs.document_qa import answer_with_graph
 from app.config import settings
 from app.database import Base, engine, get_db
 from app.document_service import delete_document_file, extract_document_text, save_document
@@ -76,7 +78,12 @@ from app.schemas import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
-    yield
+    with checkpointer_lifespan(settings.database_url) as checkpointer:
+        configure_checkpointer(checkpointer)
+        try:
+            yield
+        finally:
+            configure_checkpointer(None)
 
 
 app = FastAPI(title="AutoPM AI", version="0.1.0", lifespan=lifespan)
@@ -557,6 +564,11 @@ def answer_project_question_with_operation(project_id, payload, request, db, ide
             generate=lambda question, passages: answer_sources(
                 generate_answer(question, passages, payload.model), passages
             ),
+            workflow_context=WorkflowContext(
+                name="document_qa", model=payload.model or settings.ollama_model,
+                project_id=project_id, user_id=user.id, operation_id=operation.id,
+                prompt_keys=("document_question_rewrite", "document_question_answer"),
+            ),
         )
     except (OSError, PdfReadError) as error:
         operation.check()
@@ -633,7 +645,11 @@ def ask_agent(
             validate_ai_model(payload.model, payload.allow_external)
             history = ProjectChatHistory(db, user_id, project_id, "agent")
             answer = run_agent(payload.message, history.messages, payload.model,
-                               project_tools(db, project_id, role, proposals, user_id))
+                               project_tools(db, project_id, role, proposals, user_id),
+                               workflow_context=WorkflowContext(
+                                   name="project_agent", model=payload.model, project_id=project_id,
+                                   user_id=user_id, operation_id=operation.id, prompt_keys=("project_agent",),
+                               ))
             with operation.commit_guard():
                 history.add_turn(payload.message, answer, [], "agent")
                 previews = [item for item in proposals if item["tool"] == "create_jira_tickets"]
@@ -888,6 +904,11 @@ def create_wbs_draft_with_operation(project_id, payload, request, db, identity, 
             [selected[doc_id] for doc_id in payload.supporting_document_ids],
             payload.model,
             db,
+            workflow_context=WorkflowContext(
+                name="wbs_generation", model=payload.model, project_id=project_id,
+                user_id=user.id, operation_id=operation.id,
+                prompt_keys=("wbs_scope_items", "wbs_dependencies"),
+            ),
         )
     except (OSError, PdfReadError) as error:
         operation.check()
@@ -1004,7 +1025,14 @@ def create_risk_analysis(
                 audit(db, identity, request, "risk.analyse", project_id, outcome, organization_id, project_id)
 
             try:
-                analyse(project_context(data), items, payload.model, progress)
+                analyse(
+                    project_context(data), items, payload.model, progress,
+                    workflow_context=WorkflowContext(
+                        name="risk_analysis", model=payload.model, project_id=project_id,
+                        user_id=user_id, operation_id=operation.id,
+                        prompt_keys=("risk_overview", "risk_batch"),
+                    ),
+                )
             except OperationCancelled:
                 raise
             except (httpx.HTTPError, ValueError, OnlineAIError) as error:

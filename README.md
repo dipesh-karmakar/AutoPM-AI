@@ -13,8 +13,11 @@
 ## Start the application
 
 ```bash
+docker ps -q | xargs -r docker stop
 cp .env.example .env
 docker compose up --build
+export OLLAMA_MODELS_DIR="/home/basilisk/Project_AutoPM-AI/AutoPM-AI/ollama/models"
+docker compose --profile ai up -d ollama (for local model)
 ```
 
 - Frontend: http://localhost:5173
@@ -54,17 +57,32 @@ provider.
 
 ## LangChain and LangGraph
 
-- **Models, documents, retrieval:** local chat uses LangChain `ChatOllama`; prompts, embeddings,
-  document loading, splitting and retrieval use LangChain components (`backend/app/ai_chain.py`).
-  Online providers keep their own request code, wrapped in a LangChain chat model.
-- **Graphs:** document questions (`chat_graph.py`), WBS generation (`wbs_graph.py`) and the agent
-  (`agent.py`) run as LangGraph graphs.
-- **Memory:** chat history is saved per user and project (`memory.py`). Deleting a document removes
-  saved answers that may repeat its text.
-- **Agent:** open **AI Assistant** to ask about a project. The agent can propose project, document
-  and WBS changes; nothing changes until you press **Approve**, and your project role still applies.
-  Personal API tokens (including MCP tokens) cannot approve or reject proposals.
-  Local models need tool support (qwen and mistral).
+AI workflow infrastructure is grouped under `backend/app/ai/`:
+
+- **Models and runtime:** `models.py` constructs local and online chat models and LangChain adapters
+  for embeddings, document loading, splitting and passage retrieval. `runtime.py` provides the shared
+  provider-aware text completion entry point used by document Q&A, WBS and risk workflows.
+- **Prompts:** `prompts.py` holds named, source-versioned prompts for the assistant, document Q&A and
+  risk analysis, and WBS generation.
+- **Graphs:** `graphs/document_qa.py`, `graphs/wbs.py`, `graphs/project_agent.py` and
+  `graphs/risk_analysis.py` coordinate their respective AI workflows. Nodes call shared model/runtime
+  interfaces and domain-owned retrieval or tool services.
+- **Workflow context:** graph calls carry workflow name, selected model, project/user scope, operation ID,
+  and the prompt versions used in LangGraph run metadata. Operation IDs are also supplied as LangGraph
+  thread IDs as checkpoint keys. PostgreSQL deployments persist LangGraph checkpoints in the app
+  database; SQLite development uses an in-memory saver. Checkpoints are state snapshots, not a
+  user-facing resume API: operation registration and cancellation remain process-local, and WBS
+  generation still keeps intermediate aggregation data in service closures, so it cannot yet resume
+  correctly after a process restart. Checkpoint rows may contain prompts, messages, and retrieved
+  passages, so database access, backups, and retention apply to them too.
+- **Tools:** `tools/project.py` exposes project-scoped read and proposal tools to the assistant graph.
+  Tools record proposals; application routes enforce authorization and human approval before changes.
+- **Memory:** `backend/app/memory.py` implements LangChain `BaseChatMessageHistory` over PostgreSQL,
+  scoped per user, project and conversation kind. It stores durable chat history separately from
+  LangGraph execution checkpoints.
+
+Authentication, role checks, database transactions, audit events, provider consent and external side
+effects remain application responsibilities. Local models need tool support (qwen and mistral).
 
 LangSmith tracing is disabled.
 

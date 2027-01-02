@@ -484,7 +484,7 @@ def fake_ollama(monkeypatch, content, inspect):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    monkeypatch.setattr("app.ai_chain.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr("app.ai.models.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
     try:
         yield
     finally:
@@ -1573,7 +1573,7 @@ def test_wbs_generation_discards_result_if_source_deleted(tmp_path, monkeypatch)
         files={"file": ("scope.txt", b"Implement telemetry.", "text/plain")},
     ).json()
 
-    def changed(scope, supporting, model, db):
+    def changed(scope, supporting, model, db, workflow_context=None):
         snapshots = [{"id": scope.id, "name": scope.original_name, "version": scope.version,
                       "approval_status": scope.approval_status, "checksum": scope.checksum}]
         with SessionLocal() as other:
@@ -1608,7 +1608,7 @@ def test_stop_interrupts_inflight_wbs_and_does_not_save(tmp_path, monkeypatch):
     try:
         monkeypatch.setattr(settings, "document_storage", str(tmp_path))
         monkeypatch.setattr("app.main.list_models", lambda: [{"name": "local:one"}])
-        monkeypatch.setattr("app.ai_chain.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr("app.ai.models.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
         unloaded = []
         monkeypatch.setattr("app.ai_operations.unload_model", unloaded.append)
         owner = dev_headers("stop-wbs-owner")
@@ -1650,7 +1650,7 @@ def test_stop_before_wbs_commit_rolls_back(tmp_path, monkeypatch):
     base = f"/api/v1/projects/{project_id}"
     operation_id = client.post(f"{base}/ai/operations", headers=owner, json={"model": "local:one"}).json()["id"]
 
-    def generate(scope, supporting, model, db):
+    def generate(scope, supporting, model, db, workflow_context=None):
         return ([{"id": scope.id, "name": scope.original_name, "version": scope.version,
                   "approval_status": scope.approval_status, "checksum": scope.checksum}], [], [])
 
