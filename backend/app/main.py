@@ -674,6 +674,9 @@ def list_agent_actions(
 
 def claim_agent_action(db, project_id, action_id, identity, status):
     """Moves a pending action to `status` atomically, so it cannot run twice."""
+    # API tokens are for MCP and other programs; deciding on a proposal is left to a person.
+    if identity.token_kind == "api":
+        raise HTTPException(status_code=403, detail="Sign in to the application to approve or reject proposals.")
     user, _ = require_project_role(project_id, {"viewer", "member", "manager", "admin"}, db, identity)
     claimed = db.query(AgentAction).filter_by(
         id=action_id, project_id=project_id, user_id=user.id, status="pending"
@@ -688,9 +691,6 @@ def execute_agent_action(action, project_id, request, db, identity):
     """Uses the normal endpoints, so their role checks, validation and audit apply."""
     arguments = action.arguments
     if action.tool == "create_jira_tickets":
-        # An MCP token can propose, but only a signed-in person can approve writing to Jira.
-        if identity.token_kind != "session":
-            raise HTTPException(status_code=403, detail="Sign in to the application to approve Jira tickets.")
         user = jira.member(db, identity, project_id, {"member", "manager", "admin"})
         return jira.create_tickets(db, user, project_id, arguments)
     if action.tool == "update_project":
