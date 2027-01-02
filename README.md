@@ -63,6 +63,7 @@ provider.
   saved answers that may repeat its text.
 - **Agent:** open **AI Assistant** to ask about a project. The agent can propose project, document
   and WBS changes; nothing changes until you press **Approve**, and your project role still applies.
+  Personal API tokens (including MCP tokens) cannot approve or reject proposals.
   Local models need tool support (qwen and mistral).
 
 LangSmith tracing is disabled.

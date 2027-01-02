@@ -1,6 +1,7 @@
 """Agent approval flow and saved chat memory."""
 
 import pytest
+from datetime import timedelta
 from io import BytesIO
 
 from langchain_core.messages import AIMessage
@@ -9,6 +10,7 @@ from openpyxl import Workbook
 from test_projects import client, dev_headers  # noqa: F401  (also sets up the test database and DEV_AUTH)
 from app.config import settings
 from app.database import SessionLocal
+from app.local_auth import issue_token
 from app.memory import ProjectChatHistory
 
 
@@ -106,3 +108,21 @@ def test_approving_document_and_stale_wbs_change(project, monkeypatch):
 
     assert client.post(f"{base}/agent/actions/{first[1]['id']}/approve", headers=owner).status_code == 200
     assert [item["original_name"] for item in client.get(f"{base}/documents", headers=owner).json()] == ["Notes.md"]
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_api_token_cannot_decide_on_a_proposal(project, monkeypatch, decision):
+    base, owner, _ = project
+    fake_model(monkeypatch, ("propose_project_update", {"name": "Renamed"}))
+    action = ask(base, owner)["actions"][0]
+    # An API token that belongs to the same user who may approve.
+    user_id = client.get("/api/v1/me", headers=owner).json()["user"]["id"]
+    with SessionLocal() as db:
+        token, _ = issue_token(db, user_id, "api", "mcp", timedelta(days=1))
+
+    url = f"{base}/agent/actions/{action['id']}/{decision}"
+    response = client.post(url, headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 403, response.text
+    assert client.get(base, headers=owner).json()["name"] == "Agent"
+    assert client.get(f"{base}/agent/actions", headers=owner).json()[0]["status"] == "pending"
+    assert client.post(url, headers=owner).status_code == 200
